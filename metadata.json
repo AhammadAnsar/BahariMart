@@ -1,0 +1,6 @@
+{
+  "name": "BahariMart",
+  "description": "BahariMart — Multi-vendor Headless Commerce Platform for Bangladesh (Shared Hosting First, Cloud Ready)",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,63 @@
+name: Security & Quality Gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly dependency audit every Monday at 03:00 UTC
+    - cron: '0 3 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  security-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22 LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-fund
+          fi
+
+      - name: Check for forbidden committed artifacts or secrets
+        run: |
+          if ls 0/baharimart-db.json public/assets/aistudio/*.xml *.sqlite 2>/dev/null; then
+            echo "ERROR: Sensitive database or public dump artifacts detected in repository!"
+            exit 1
+          fi
+          if grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}" src/ server/ server.ts 2>/dev/null; then
+            echo "ERROR: Potential hardcoded secret detected!"
+            exit 1
+          fi
+
+      - name: Dependency vulnerability audit (high/critical gate)
+        run: npm audit --audit-level=high
+
+      - name: TypeScript typecheck & lint
+        run: npm run lint
+
+      - name: Production build check
+        run: npm run build
+
+      - name: Run unit & security regression test suite
+        run: |
+          npx --yes tsx --test \
+            server/security/remediation.test.ts \
+            server/routes/customerAndOrders.test.ts \
+            server/routes/productionReadiness.test.ts \
+            server/routes/unifiedAdmin.test.ts \
+            server/routes/courierRoutes.test.ts \
+            src/shared/*.test.ts
