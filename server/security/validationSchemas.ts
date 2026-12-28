@@ -115,6 +115,11 @@ export const backupRestorePayloadSchema = z
     jobs: z.array(z.record(z.string(), z.unknown())).optional(),
     meta: z.record(z.string(), z.unknown()).optional(),
     flashSalesSeeded: z.boolean().optional(),
+    incompleteCheckouts: z.array(z.record(z.string(), z.unknown())).optional(),
+    fraudBlocklist: z.array(z.record(z.string(), z.unknown())).optional(),
+    fraudTrustedPhones: z.array(z.record(z.string(), z.unknown())).optional(),
+    fraudRules: z.record(z.string(), z.unknown()).optional(),
+    bundleOffers: z.array(z.record(z.string(), z.unknown())).optional(),
     // Explicitly ignored/stripped if present in legacy exports
     adminPasswordHash: z.unknown().optional(),
     sellerCredentials: z.unknown().optional(),

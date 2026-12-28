@@ -56,29 +56,49 @@ export function parseStoredCartEntries(raw: string | null | undefined): StoredCa
  * Drops inactive/deleted SKUs, refreshes product prices/metadata, and clamps
  * physical SKU quantities to currently available stock.
  */
-export function reconcileStoredCartWithCatalog(
+export interface UnavailableCartEntry {
+  productId: string;
+  variantId: string;
+  quantity: number;
+  reason: 'NOT_FOUND' | 'INACTIVE' | 'OUT_OF_STOCK';
+}
+
+export function reconcileStoredCartDetailed(
   entries: StoredCartEntry[],
   catalog: ProductRecord[]
-): CartLine[] {
-  if (entries.length === 0 || catalog.length === 0) return [];
+): { lines: CartLine[]; unavailableEntries: UnavailableCartEntry[] } {
+  if (entries.length === 0) return { lines: [], unavailableEntries: [] };
   const productById = new Map<string, ProductRecord>();
   for (const prod of catalog) {
-    if (prod.active !== false) {
-      productById.set(prod.id, prod);
-    }
+    productById.set(prod.id, prod);
   }
 
   const lines: CartLine[] = [];
+  const unavailableEntries: UnavailableCartEntry[] = [];
+
   for (const entry of entries) {
     const product = productById.get(entry.productId);
-    if (!product) continue;
+    if (!product) {
+      unavailableEntries.push({ ...entry, reason: 'NOT_FOUND' });
+      continue;
+    }
+    if (product.active === false) {
+      unavailableEntries.push({ ...entry, reason: 'INACTIVE' });
+      continue;
+    }
     const variant = product.variants.find((v) => v.id === entry.variantId);
-    if (!variant) continue;
+    if (!variant) {
+      unavailableEntries.push({ ...entry, reason: 'NOT_FOUND' });
+      continue;
+    }
 
     let qty = Math.max(1, Math.min(99, Math.floor(entry.quantity)));
     if (!isVariantUnlimitedStock(product, variant)) {
       const available = Math.max(0, variant.stock - variant.reservedStock);
-      if (available <= 0) continue;
+      if (available <= 0) {
+        unavailableEntries.push({ ...entry, reason: 'OUT_OF_STOCK' });
+        continue;
+      }
       qty = Math.min(qty, available);
     }
 
@@ -93,7 +113,15 @@ export function reconcileStoredCartWithCatalog(
       lines.push({ product, variantId: variant.id, quantity: qty });
     }
   }
-  return lines;
+  return { lines, unavailableEntries };
+}
+
+export function reconcileStoredCartWithCatalog(
+  entries: StoredCartEntry[],
+  catalog: ProductRecord[]
+): CartLine[] {
+  if (entries.length === 0 || catalog.length === 0) return [];
+  return reconcileStoredCartDetailed(entries, catalog).lines;
 }
 
 export function loadStoredCartEntries(): StoredCartEntry[] {

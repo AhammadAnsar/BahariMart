@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express, { Router, type Request, type Response } from 'express';
 import {
   getAllDivisions,
@@ -10,6 +12,7 @@ import {
 } from 'bangladesh-geo-data';
 import {
   getProductType,
+  isProductPublishable,
   isVariantUnlimitedStock,
   parseWooCommerceImport,
   parseWordPressWxrImport,
@@ -27,6 +30,8 @@ import {
   type ProductType,
   type ProductVariant,
 } from '../../src/shared/commerce';
+import { bdtToPoisha } from '../../src/shared/money';
+import { assertOrderStatusTransition } from '../../src/shared/orderStateMachine';
 import {
   normalizeProductPageLayout,
   sanitizeProductLandingConfig,
@@ -59,8 +64,12 @@ import {
   encryptSecret,
   generateSecureId,
   generateSecureLicenseKeyCode,
+  sha256Hex,
+  signScopedCapabilityToken,
   timingSafeStringEqual,
+  verifyScopedCapabilityToken,
 } from '../security/crypto';
+import { asyncHandler } from './asyncHandler';
 import { createTotpEnrollment, verifyTotpOrRecoveryCode } from '../security/mfa';
 import { emitStructuredAuditLog } from '../security/logger';
 import {
@@ -357,7 +366,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         : 'featured';
     const inStock = req.query.inStock === 'true';
     const page = Number(req.query.page || 1);
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit || 48)));
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 48)));
 
     const cacheKey = `catalog:list:${q}:${category}:${productTypeFilter}:${sellerId}:${sort}:${inStock}:${page}:${limit}`;
     const cached = cache.get(cacheKey);
@@ -367,9 +376,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     const db = store.snapshot();
-    const activeSellerIds = new Set(db.sellers.filter((s) => s.status === 'ACTIVE').map((s) => s.id));
     const eligibleProducts = db.products.filter((p) => {
-      if (!p.active || !activeSellerIds.has(p.sellerId)) return false;
+      if (!isProductPublishable(p, db.sellers)) return false;
       if (productTypeFilter !== 'all' && getProductType(p) !== productTypeFilter) return false;
       return true;
     });
@@ -388,6 +396,27 @@ export function createApiRouter(deps: ApiDependencies): Router {
     res.json(result);
   });
 
+  // D01: Hydrate arbitrary cart SKU IDs beyond initial storefront catalog page
+  router.post('/catalog/products/by-ids', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const cleanIds = Array.from(
+      new Set(
+        rawIds
+          .filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id: string) => id.trim())
+      )
+    ).slice(0, 100);
+    if (cleanIds.length === 0) {
+      res.json({ items: [] });
+      return;
+    }
+    const idSet = new Set(cleanIds);
+    const db = store.snapshot();
+    const items = db.products.filter((p) => idSet.has(p.id) && isProductPublishable(p, db.sellers));
+    res.json({ items });
+  });
+
   router.get('/catalog/products/:slug', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'public, max-age=30');
     const slug = req.params.slug;
@@ -399,7 +428,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     const db = store.snapshot();
-    const product = db.products.find((p) => p.slug === slug && p.active);
+    const product = db.products.find((p) => p.slug === slug && isProductPublishable(p, db.sellers));
     if (!product) {
       res.status(404).json({ error: 'Product not found' });
       return;
@@ -441,7 +470,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     for (const product of db.products) {
-      if (!product.active) continue;
+      if (!isProductPublishable(product, db.sellers)) continue;
       const existing = map.get(product.categorySlug);
       if (existing) {
         existing.count += 1;
@@ -509,150 +538,304 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
-  // Helper: Atomically finalize a verified online payment (CRIT-01)
+  // Helper: Atomically finalize a verified online payment inside ONE SQL transaction (B03, B04, B12)
   function finalizeVerifiedOnlinePayment(
     orderNumber: string,
     verification: PaymentVerificationResult
-  ): { ok: boolean; alreadyPaid?: boolean; error?: string; order?: ReturnType<CommerceStore['snapshot']>['orders'][number] } {
+  ): {
+    ok: boolean;
+    alreadyPaid?: boolean;
+    error?: string;
+    order?: ReturnType<CommerceStore['snapshot']>['orders'][number];
+  } {
     if (!verification.verified || !verification.verifiedTrxId) {
       return { ok: false, error: verification.error || 'Payment verification failed.' };
     }
 
-    const intent = store.sql.findPaymentIntentByOrderOrGatewayId(orderNumber);
-    if (intent && intent.status === 'VERIFIED' && intent.verifiedTrxId === verification.verifiedTrxId) {
-      const existingOrder = store.snapshot().orders.find((o) => o.orderNumber === orderNumber);
-      return { ok: true, alreadyPaid: true, order: existingOrder };
-    }
-
-    // Prevent transaction ID reuse across orders
-    if (store.sql.isVerifiedTrxUsed(verification.verifiedTrxId)) {
-      return { ok: false, error: 'Payment transaction reference has already been used.' };
-    }
-
     const nowIso = new Date().toISOString();
-    const updatedOrder = store.mutate((draft) => {
-      const order = draft.orders.find((o) => o.orderNumber === orderNumber);
-      if (!order) throw new Error('Order not found');
-      if (order.paymentStatus === 'PAID') {
-        return order;
-      }
-      if (order.paymentStatus === 'REFUNDED') {
-        throw new Error('Cannot verify payment for a refunded order');
-      }
+    try {
+      const outcome = store.mutate((draft) => {
+        const order = draft.orders.find((o) => o.orderNumber === orderNumber);
+        if (!order) throw new Error('Order not found');
 
-      order.paymentStatus = 'PAID';
-      order.paidAmountBdt = order.totalPayableBdt;
-      order.gatewayRef = verification.verifiedTrxId!;
+        const gw = draft.paymentGateways.find((g) => g.id === verification.gateway);
+        const existingIntent = store.sql.findPaymentIntentByOrderOrGatewayId(orderNumber);
+        const env: 'sandbox' | 'live' =
+          existingIntent?.environment || (gw?.sandboxMode ? 'sandbox' : 'live');
 
-      if (Array.isArray(order.digitalDeliverables) && order.digitalDeliverables.length > 0) {
-        order.digitalFulfillmentStatus = 'INSTANT_DELIVERED';
-        for (const d of order.digitalDeliverables) {
-          d.unlocked = true;
-          const alreadyHasKey = draft.licenseKeys.some(
-            (lk) => lk.orderNumber === order.orderNumber && lk.productId === d.productId
-          );
-          if (!alreadyHasKey) {
-            draft.licenseKeys.unshift({
-              id: generateSecureId('lic'),
-              keyCode: generateSecureLicenseKeyCode('BM'),
-              orderNumber: order.orderNumber,
-              productId: d.productId,
-              productTitle: d.titleEn,
-              customerPhone: order.phone,
-              customerEmail: order.email || '',
-              status: 'ACTIVE',
-              activationsUsed: 0,
-              maxActivations: 3,
-              issuedAt: nowIso,
-              expiresAt: null,
-            });
+        if (
+          existingIntent &&
+          existingIntent.status === 'VERIFIED' &&
+          existingIntent.verifiedTrxId === verification.verifiedTrxId
+        ) {
+          return { alreadyPaid: true as const, order, env };
+        }
+
+        if (order.paymentStatus === 'PAID' || order.paymentStatus === 'PAID_SANDBOX') {
+          return { alreadyPaid: true as const, order, env };
+        }
+        if (order.paymentStatus === 'REFUNDED') {
+          throw new Error('Cannot verify payment for a refunded order');
+        }
+
+        // B03: Uniquely enforce trxId replay prevention inside the same SQL transaction
+        if (store.sql.isVerifiedTrxUsed(verification.verifiedTrxId!, verification.gateway, env)) {
+          throw new Error('Payment transaction reference has already been used.');
+        }
+
+        // B04: Sandbox verifications NEVER credit real PAID revenue or unlock commercial deliverables
+        const isSandbox = env === 'sandbox';
+        order.paymentStatus = isSandbox ? 'PAID_SANDBOX' : 'PAID';
+        order.paidAmountBdt = order.totalPayableBdt;
+        order.gatewayRef = verification.verifiedTrxId!;
+
+        if (!isSandbox) {
+          store.sql.updateOrderReservationsStatus(order.id, 'CONSUMED');
+
+          if (Array.isArray(order.digitalDeliverables) && order.digitalDeliverables.length > 0) {
+            order.digitalFulfillmentStatus = 'INSTANT_DELIVERED';
+            for (const d of order.digitalDeliverables) {
+              d.unlocked = true;
+              const alreadyHasKey = draft.licenseKeys.some(
+                (lk) => lk.orderNumber === order.orderNumber && lk.productId === d.productId
+              );
+              if (!alreadyHasKey) {
+                draft.licenseKeys.unshift({
+                  id: generateSecureId('lic'),
+                  keyCode: generateSecureLicenseKeyCode('BM'),
+                  orderNumber: order.orderNumber,
+                  productId: d.productId,
+                  productTitle: d.titleEn,
+                  customerPhone: order.phone,
+                  customerEmail: order.email || '',
+                  status: 'ACTIVE',
+                  activationsUsed: 0,
+                  maxActivations: 3,
+                  issuedAt: nowIso,
+                  expiresAt: null,
+                });
+              }
+            }
+          }
+
+          for (const sub of draft.subOrders) {
+            if (sub.orderId === order.id && sub.fulfillmentType === 'DIGITAL' && sub.status === 'PENDING') {
+              sub.status = 'DELIVERED';
+              sub.deliveredAt = nowIso;
+              sub.updatedAt = nowIso;
+            }
+          }
+
+          // B12: Post balanced double-entry poisha journal for live verified payment
+          const totalPoisha = bdtToPoisha(order.totalPayableBdt);
+          if (totalPoisha > 0) {
+            const subs = draft.subOrders.filter((s) => s.orderId === order.id);
+            const postings: Array<{
+              accountCode: string;
+              direction: 'DEBIT' | 'CREDIT';
+              amountPoisha: number;
+              sellerId?: string | null;
+              orderId?: string | null;
+              referenceId?: string | null;
+              memo: string;
+            }> = [
+              {
+                accountCode: `GATEWAY_RECEIVABLE:${verification.gateway}`,
+                direction: 'DEBIT',
+                amountPoisha: totalPoisha,
+                orderId: order.id,
+                referenceId: verification.verifiedTrxId!,
+                memo: `Verified ${verification.gateway} capture for ${order.orderNumber}`,
+              },
+            ];
+            let creditedPoisha = 0;
+            for (const sub of subs) {
+              const commP = bdtToPoisha(Math.max(0, sub.commissionAmountBdt));
+              const netP = bdtToPoisha(Math.max(0, sub.netSellerPayoutBdt));
+              if (commP > 0) {
+                postings.push({
+                  accountCode: 'PLATFORM_COMMISSION_REVENUE',
+                  direction: 'CREDIT',
+                  amountPoisha: commP,
+                  sellerId: sub.sellerId,
+                  orderId: order.id,
+                  referenceId: sub.subOrderNumber,
+                  memo: `Marketplace commission for ${sub.subOrderNumber}`,
+                });
+                creditedPoisha += commP;
+              }
+              if (netP > 0) {
+                postings.push({
+                  accountCode: 'SELLER_PAYABLE',
+                  direction: 'CREDIT',
+                  amountPoisha: netP,
+                  sellerId: sub.sellerId,
+                  orderId: order.id,
+                  referenceId: sub.subOrderNumber,
+                  memo: `Net vendor payable for ${sub.subOrderNumber}`,
+                });
+                creditedPoisha += netP;
+              }
+            }
+            const residualPoisha = totalPoisha - creditedPoisha;
+            if (residualPoisha > 0) {
+              postings.push({
+                accountCode: 'DELIVERY_AND_TAX_CLEARING',
+                direction: 'CREDIT',
+                amountPoisha: residualPoisha,
+                orderId: order.id,
+                referenceId: order.orderNumber,
+                memo: `Delivery/tax/rounding allocation for ${order.orderNumber}`,
+              });
+            } else if (residualPoisha < 0) {
+              postings.push({
+                accountCode: 'PROMO_SUBSIDY_EXPENSE',
+                direction: 'DEBIT',
+                amountPoisha: Math.abs(residualPoisha),
+                orderId: order.id,
+                referenceId: order.orderNumber,
+                memo: `Platform promo/rounding subsidy for ${order.orderNumber}`,
+              });
+            }
+            store.sql.appendBalancedLedgerJournal(`jrn:pay:${order.id}`, postings);
           }
         }
-      }
 
-      for (const sub of draft.subOrders) {
-        if (sub.orderId === order.id && sub.fulfillmentType === 'DIGITAL' && sub.status === 'PENDING') {
-          sub.status = 'DELIVERED';
-          sub.updatedAt = nowIso;
+        const pendingTx = draft.transactions.find(
+          (t) => t.orderId === order.id && t.status === 'PENDING'
+        );
+        if (pendingTx) {
+          pendingTx.status = 'CLEARED';
+          pendingTx.reference = verification.verifiedTrxId!;
+          pendingTx.note = `Server-verified ${verification.gateway} (${env}) payment (TrxID: ${verification.verifiedTrxId})`;
+        } else {
+          draft.transactions.unshift({
+            id: generateSecureId('tx'),
+            txNumber: `TX-${order.orderNumber}-VERIFIED`,
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            gatewayMethod: verification.gateway,
+            type: 'CHARGE',
+            amountBdt: order.totalPayableBdt,
+            feeBdt: 0,
+            netAmountBdt: order.totalPayableBdt,
+            status: 'CLEARED',
+            reference: verification.verifiedTrxId!,
+            note: `Server-verified ${verification.gateway} (${env}) payment`,
+            createdAt: nowIso,
+          });
         }
-      }
 
-      const pendingTx = draft.transactions.find(
-        (t) => t.orderId === order.id && t.status === 'PENDING'
-      );
-      if (pendingTx) {
-        pendingTx.status = 'CLEARED';
-        pendingTx.reference = verification.verifiedTrxId!;
-        pendingTx.note = `Server-verified ${verification.gateway} payment (TrxID: ${verification.verifiedTrxId})`;
-      } else {
-        draft.transactions.unshift({
-          id: generateSecureId('tx'),
-          txNumber: `TX-${order.orderNumber}-VERIFIED`,
-          orderId: order.id,
-          orderNumber: order.orderNumber,
-          gatewayMethod: verification.gateway,
-          type: 'CHARGE',
-          amountBdt: order.totalPayableBdt,
-          feeBdt: 0,
-          netAmountBdt: order.totalPayableBdt,
-          status: 'CLEARED',
-          reference: verification.verifiedTrxId!,
-          note: `Server-verified ${verification.gateway} payment`,
-          createdAt: nowIso,
-        });
-      }
-
-      order.timeline.push({
-        status: 'PAID',
-        note: `Payment verified server-side via ${verification.gateway} (Ref: ${verification.verifiedTrxId})`,
-        at: nowIso,
-      });
-      if (order.digitalDeliverables && order.digitalDeliverables.length > 0) {
         order.timeline.push({
-          status: 'DIGITAL_DELIVERED',
-          note: `${order.digitalDeliverables.length} digital download(s) unlocked after verified payment.`,
+          status: order.paymentStatus,
+          note: isSandbox
+            ? `Sandbox payment verified via ${verification.gateway} (Ref: ${verification.verifiedTrxId}). Sandbox orders are excluded from commercial fulfillment and seller payouts.`
+            : `Payment verified server-side via ${verification.gateway} (Ref: ${verification.verifiedTrxId})`,
           at: nowIso,
         });
+        if (!isSandbox && order.digitalDeliverables && order.digitalDeliverables.length > 0) {
+          order.timeline.push({
+            status: 'DIGITAL_DELIVERED',
+            note: `${order.digitalDeliverables.length} digital download(s) unlocked after verified payment.`,
+            at: nowIso,
+          });
+        }
+
+        if (existingIntent) {
+          store.sql.upsertPaymentIntent({
+            ...existingIntent,
+            environment: env,
+            status: 'VERIFIED',
+            verifiedTrxId: verification.verifiedTrxId!,
+            rawVerificationJson: JSON.stringify(verification.rawResponse || {}),
+            updatedAt: nowIso,
+          });
+        } else {
+          store.sql.upsertPaymentIntent({
+            id: generateSecureId('pi'),
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+            gateway: verification.gateway,
+            environment: env,
+            gatewayPaymentId: verification.verifiedTrxId!,
+            amountBdt: order.totalPayableBdt,
+            currency: 'BDT',
+            status: 'VERIFIED',
+            verifiedTrxId: verification.verifiedTrxId!,
+            rawVerificationJson: JSON.stringify(verification.rawResponse || {}),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        return { alreadyPaid: false as const, order, env };
+      });
+
+      if (!outcome.alreadyPaid) {
+        emitStructuredAuditLog({
+          actorId: 'payment-gateway',
+          actorRole: 'SYSTEM',
+          action: 'PAYMENT_VERIFIED',
+          resource: 'order',
+          resourceId: outcome.order.orderNumber,
+          outcome: 'SUCCESS',
+          summary: `Verified ${verification.gateway} (${outcome.env}) payment for ${outcome.order.orderNumber} (${verification.verifiedTrxId})`,
+        });
       }
-      return order;
-    });
 
-    if (intent) {
-      store.sql.upsertPaymentIntent({
-        ...intent,
-        status: 'VERIFIED',
-        verifiedTrxId: verification.verifiedTrxId,
-        rawVerificationJson: JSON.stringify(verification.rawResponse || {}),
-        updatedAt: nowIso,
-      });
-    } else {
-      store.sql.upsertPaymentIntent({
-        id: generateSecureId('pi'),
-        orderId: updatedOrder.id,
-        orderNumber: updatedOrder.orderNumber,
-        gateway: verification.gateway,
-        gatewayPaymentId: verification.verifiedTrxId,
-        amountBdt: updatedOrder.totalPayableBdt,
-        currency: 'BDT',
-        status: 'VERIFIED',
-        verifiedTrxId: verification.verifiedTrxId,
-        rawVerificationJson: JSON.stringify(verification.rawResponse || {}),
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      });
+      return { ok: true, alreadyPaid: outcome.alreadyPaid, order: outcome.order };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Payment finalization failed.' };
     }
+  }
 
-    emitStructuredAuditLog({
-      actorId: 'payment-gateway',
-      actorRole: 'SYSTEM',
-      action: 'PAYMENT_VERIFIED',
-      resource: 'order',
-      resourceId: updatedOrder.orderNumber,
-      outcome: 'SUCCESS',
-      summary: `Verified ${verification.gateway} payment for ${updatedOrder.orderNumber} (${verification.verifiedTrxId})`,
-    });
-
-    return { ok: true, order: updatedOrder };
+  // Helper: Release reserved inventory for failed/cancelled online gateway sessions (B13)
+  function releaseUnpaidOrderReservation(orderNumber: string, reason: 'FAILED' | 'CANCELLED'): void {
+    const cleanNum = orderNumber.trim().toUpperCase();
+    if (!cleanNum) return;
+    let released = false;
+    try {
+      store.mutate((draft) => {
+        const order = draft.orders.find((o) => o.orderNumber.toUpperCase() === cleanNum);
+        if (!order || order.paymentStatus !== 'PAYMENT_PENDING') return;
+        const activeRes = store.sql.listActiveReservationsForOrder(order.id);
+        for (const r of activeRes) {
+          const prod = draft.products.find((p) => p.id === r.productId);
+          const variant = prod?.variants.find((v) => v.id === r.variantId);
+          if (variant) {
+            variant.reservedStock = Math.max(0, variant.reservedStock - r.quantity);
+          }
+        }
+        store.sql.updateOrderReservationsStatus(order.id, 'RELEASED');
+        const nowIso = new Date().toISOString();
+        order.paymentStatus = 'FAILED';
+        for (const sub of draft.subOrders) {
+          if (sub.orderId === order.id && sub.status === 'PENDING') {
+            sub.status = 'CANCELLED';
+            sub.updatedAt = nowIso;
+          }
+        }
+        order.timeline.push({
+          status: reason,
+          note: `Online payment ${reason.toLowerCase()}; reserved stock released back to inventory.`,
+          at: nowIso,
+        });
+        const intent = store.sql.findPaymentIntentByOrderOrGatewayId(order.orderNumber);
+        if (intent && intent.status === 'INITIATED') {
+          store.sql.upsertPaymentIntent({
+            ...intent,
+            status: 'FAILED',
+            updatedAt: nowIso,
+          });
+        }
+        released = true;
+      });
+    } catch {
+      // Best-effort cleanup; periodic reservation expiry sweep guarantees eventual release
+    }
+    if (released) {
+      cache.invalidatePrefix('catalog:');
+    }
   }
 
   router.post('/orders', orderRateLimiter, async (req: Request, res: Response) => {
@@ -712,18 +895,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return;
       }
 
-      const cleanIdemKey =
-        typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0
-          ? idempotencyKey.trim().slice(0, 128)
-          : crypto.randomUUID();
-
-      const existing = preSnap.orders.find((o) => o.idempotencyKey === cleanIdemKey);
-      if (existing) {
-        const subs = preSnap.subOrders.filter((s) => s.orderId === existing.id);
-        res.status(200).json({ order: existing, subOrders: subs, idempotentReplay: true });
-        return;
-      }
-
       // Compute server-authoritative cart composition BEFORE validating shipping/payment rules
       const enabledMethods = preSnap.paymentGateways
         .filter((g) => g.enabled && isPaymentGatewayConfigured(g.id))
@@ -757,6 +928,56 @@ export function createApiRouter(deps: ApiDependencies): Router {
       if (!check.valid) {
         res.status(400).json({ error: check.errors.join('. ') });
         return;
+      }
+
+      // B01: Buyer-scoped idempotency with request payload fingerprint verification
+      const cleanIdemKey =
+        typeof idempotencyKey === 'string' && idempotencyKey.trim().length > 0
+          ? idempotencyKey.trim().slice(0, 128)
+          : crypto.randomUUID();
+      const scopeKey = authenticatedCustomerPhone
+        ? `cust:${authenticatedCustomerPhone}`
+        : `guest:${check.normalizedPhone}`;
+      const requestHash = sha256Hex(
+        JSON.stringify({
+          items: items.map((i) => ({
+            productId: i.productId,
+            variantId: i.variantId,
+            quantity: Math.floor(Number(i.quantity)),
+          })),
+          phone: check.normalizedPhone,
+          paymentMethod,
+          promoCode: (promoCode || '').trim().toUpperCase(),
+          division: (division || '').trim(),
+          address: (address || '').trim(),
+        })
+      );
+
+      const existingIdem = store.sql.findIdempotencyRecord(scopeKey, cleanIdemKey);
+      if (existingIdem) {
+        if (existingIdem.requestHash !== requestHash) {
+          res.status(409).json({
+            error: 'Idempotency key has already been used with a different checkout payload.',
+          });
+          return;
+        }
+        const existingOrder = preSnap.orders.find((o) => o.id === existingIdem.orderId);
+        if (existingOrder) {
+          const subs = preSnap.subOrders.filter((s) => s.orderId === existingOrder.id);
+          res.status(200).json({
+            order: existingOrder,
+            subOrders: subs,
+            idempotentReplay: true,
+            trackingToken:
+              existingOrder.trackingToken ||
+              signScopedCapabilityToken(
+                'ORDER_TRACK',
+                { orderNumber: existingOrder.orderNumber, phone: existingOrder.phone },
+                30 * 86400
+              ),
+          });
+          return;
+        }
       }
 
       // Fraud & abuse check: reject blocked customers and excessive pending COD velocity
@@ -839,36 +1060,30 @@ export function createApiRouter(deps: ApiDependencies): Router {
           ? `Instant Digital Download · ${email.trim()}`
           : 'Instant Digital Download (No physical shipping required)';
 
-      const primaryVendorName = previewQuote.vendorSplits[0]?.sellerName || 'BahariMart Official';
-      const orderNumber = generateVendorOrderNumber({
-        siteCode: 'BM',
-        vendorName: primaryVendorName,
-        date: new Date(),
-        existingOrderNumbers: preSnap.orders.map((o) => o.orderNumber),
-      });
       const orderId = generateSecureId('ord');
       const nowIso = new Date().toISOString();
+      const paymentEnv: 'sandbox' | 'live' = gatewayConfig.sandboxMode ? 'sandbox' : 'live';
+      const initialPaymentStatus = paymentMethod === 'COD' ? ('PENDING_COD' as const) : ('PAYMENT_PENDING' as const);
+      const initialGatewayRef = paymentMethod === 'COD' ? `COD-${orderId.slice(-8).toUpperCase()}` : `INIT-${orderId.slice(-8).toUpperCase()}`;
 
-      // CRIT-01: Initiate real gateway payment session asynchronously; NEVER auto-approve online payments
-      const appBaseUrl =
-        process.env.APP_URL?.trim() ||
-        preSnap.seoConfig?.canonicalBaseUrl?.trim() ||
-        'https://baharimart.com';
-      const paymentRes = await payment.initiatePayment({
-        orderId,
-        orderNumber,
-        amountBdt: previewQuote.totalPayableBdt,
-        customerName: customerName.trim(),
-        customerPhone: check.normalizedPhone,
-        customerEmail: email?.trim() || undefined,
-        customerAddress: effectiveAddress,
-        customerDivision: effectiveDivision,
-        method: paymentMethod,
-        sandboxMode: gatewayConfig.sandboxMode,
-        appBaseUrl,
-      });
+      // B02 & B15: Commit order, atomic sequence number, idempotency record, and stock reservation
+      // BEFORE any outbound external payment gateway call.
+      const committed = store.mutate((draft) => {
+        const draftIdem = store.sql.findIdempotencyRecord(scopeKey, cleanIdemKey);
+        if (draftIdem) {
+          if (draftIdem.requestHash !== requestHash) {
+            throw new Error('IDEMPOTENCY_CONFLICT');
+          }
+          const existingOrder = draft.orders.find((o) => o.id === draftIdem.orderId);
+          if (existingOrder) {
+            return {
+              replayed: true as const,
+              order: existingOrder,
+              subOrders: draft.subOrders.filter((s) => s.orderId === existingOrder.id),
+            };
+          }
+        }
 
-      const result = store.mutate((draft) => {
         const draftEnabledMethods = draft.paymentGateways
           .filter((g) => g.enabled && isPaymentGatewayConfigured(g.id))
           .map((g) => g.id);
@@ -888,6 +1103,22 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
         if (!quote.allowedPaymentMethods.includes(paymentMethod)) {
           throw new Error(`Payment method ${paymentMethod} is not eligible for this cart`);
+        }
+
+        const primaryVendorName = quote.vendorSplits[0]?.sellerName || 'BahariMart Official';
+        const baseOrderNumber = generateVendorOrderNumber({
+          siteCode: 'BM',
+          vendorName: primaryVendorName,
+          date: new Date(),
+          existingOrderNumbers: [],
+        });
+        const dashIdx = baseOrderNumber.lastIndexOf('-');
+        const seqPrefix = dashIdx >= 0 ? baseOrderNumber.slice(0, dashIdx + 5) : baseOrderNumber;
+        const seqVal = store.sql.nextOrderSequence(seqPrefix);
+        let orderNumber = `${seqPrefix}${String(seqVal).padStart(3, '0')}`;
+        while (draft.orders.some((o) => o.orderNumber === orderNumber)) {
+          const bumped = store.sql.nextOrderSequence(seqPrefix);
+          orderNumber = `${seqPrefix}${String(bumped).padStart(3, '0')}`;
         }
 
         // MED-01: Aggregate duplicate (productId, variantId) cart lines before transactional reservation
@@ -910,8 +1141,11 @@ export function createApiRouter(deps: ApiDependencies): Router {
           }
         }
 
+        const reservationInputs: Array<{ productId: string; variantId: string; quantity: number }> = [];
         for (const line of aggregatedByVariant.values()) {
-          const prod = draft.products.find((p) => p.id === line.productId && p.active);
+          const prod = draft.products.find(
+            (p) => p.id === line.productId && isProductPublishable(p, draft.sellers)
+          );
           const variant = prod?.variants.find((v) => v.id === line.variantId);
           if (!prod || !variant) {
             throw new Error(`Item ${line.variantId} is unavailable`);
@@ -921,6 +1155,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
               throw new Error(`Insufficient stock for ${prod.titleEn} (${variant.labelEn})`);
             }
             variant.reservedStock += line.quantity;
+            if (paymentMethod !== 'COD') {
+              reservationInputs.push({
+                productId: prod.id,
+                variantId: variant.id,
+                quantity: line.quantity,
+              });
+            }
           }
         }
 
@@ -955,13 +1196,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
         const timelineEntries = [
           {
-            status: paymentRes.status === 'PAYMENT_PENDING' ? 'PAYMENT_PENDING' : 'PENDING',
-            note: `Order received (${paymentMethod}). ${paymentRes.instruction}`,
+            status: initialPaymentStatus === 'PAYMENT_PENDING' ? 'PAYMENT_PENDING' : 'PENDING',
+            note:
+              paymentMethod === 'COD'
+                ? 'Order received (COD). Pay cash in BDT upon parcel verification at delivery.'
+                : `Order received (${paymentMethod}). Awaiting verified gateway checkout completion.`,
             at: nowIso,
           },
         ];
 
-        // HIGH-10: Never overwrite an existing customer's saved profile from unauthenticated guest checkout
+        // HIGH-10 + C01: Never overwrite existing customer profile from guest checkout; use opaque customer IDs
         const cleanBdAddress = previewQuote.requiresShippingAddress
           ? sanitizeBdAddressSelection(bdAddress)
           : undefined;
@@ -970,7 +1214,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         );
         if (!linkedCustomer) {
           linkedCustomer = {
-            id: check.normalizedPhone,
+            id: generateSecureId('cust'),
             customerCode: check.normalizedPhone,
             name: customerName.trim(),
             phone: check.normalizedPhone,
@@ -1009,11 +1253,17 @@ export function createApiRouter(deps: ApiDependencies): Router {
           }
         }
 
+        const trackingToken = signScopedCapabilityToken(
+          'ORDER_TRACK',
+          { orderNumber, phone: check.normalizedPhone },
+          30 * 86400
+        );
+
         const orderRecord = {
           id: orderId,
           orderNumber,
-          idempotencyKey: cleanIdemKey,
-          customerId: check.normalizedPhone,
+          idempotencyKey: `${scopeKey}:${cleanIdemKey}`,
+          customerId: linkedCustomer.id,
           customerName: customerName.trim(),
           phone: check.normalizedPhone,
           email: email?.trim() || undefined,
@@ -1023,9 +1273,10 @@ export function createApiRouter(deps: ApiDependencies): Router {
           adminNotes: '',
           sourceLabel: 'BahariMart Storefront',
           paymentMethod,
-          paymentStatus: paymentRes.status,
+          paymentStatus: initialPaymentStatus,
           paidAmountBdt: 0,
-          gatewayRef: paymentRes.gatewayRef,
+          gatewayRef: initialGatewayRef,
+          trackingToken,
           cartComposition: quote.cartComposition,
           physicalSubtotalBdt: quote.physicalSubtotalBdt,
           digitalSubtotalBdt: quote.digitalSubtotalBdt,
@@ -1056,13 +1307,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
           orderId,
           orderNumber,
           gatewayMethod: paymentMethod,
-          type: paymentRes.status === 'PENDING_COD' ? 'COD_PENDING' : 'CHARGE',
+          type: initialPaymentStatus === 'PENDING_COD' ? 'COD_PENDING' : 'CHARGE',
           amountBdt: quote.totalPayableBdt,
           feeBdt: gatewayFeeBdt,
           netAmountBdt: Math.max(0, quote.totalPayableBdt - gatewayFeeBdt),
           status: 'PENDING',
-          reference: paymentRes.gatewayRef,
-          note: `Order ${orderNumber} (${paymentMethod} · ${paymentRes.status})`,
+          reference: initialGatewayRef,
+          note: `Order ${orderNumber} (${paymentMethod} · ${initialPaymentStatus})`,
           createdAt: nowIso,
         });
 
@@ -1080,7 +1331,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
           const subOrderNumber = `${orderNumber}-S${idx + 1}`;
           const isDigitalOnlySub = split.fulfillmentType === 'DIGITAL';
           const parcel = isDigitalOnlySub
-            ? { courierName: 'Instant Digital Delivery', trackingCode: 'PENDING-PAYMENT' }
+            ? { courierName: 'Instant Digital Delivery', trackingCode: '' }
             : logistics.createConsignment({
                 subOrderNumber,
                 division: effectiveDivision,
@@ -1112,56 +1363,148 @@ export function createApiRouter(deps: ApiDependencies): Router {
           return sub;
         });
 
-        return { order: orderRecord, subOrders: createdSubOrders };
+        return {
+          replayed: false as const,
+          order: orderRecord,
+          subOrders: createdSubOrders,
+          reservationInputs,
+        };
       });
 
-      // Persist payment intent in SQL for online gateways
-      if (paymentRes.status === 'PAYMENT_PENDING' && paymentMethod !== 'COD') {
-        store.sql.upsertPaymentIntent({
-          id: generateSecureId('pi'),
-          orderId: result.order.id,
-          orderNumber: result.order.orderNumber,
-          gateway: paymentMethod,
-          gatewayPaymentId: paymentRes.gatewayPaymentId || paymentRes.gatewayRef,
-          amountBdt: result.order.totalPayableBdt,
-          currency: 'BDT',
-          status: 'INITIATED',
-          verifiedTrxId: null,
-          rawVerificationJson: null,
-          createdAt: nowIso,
-          updatedAt: nowIso,
+      if (committed.replayed) {
+        res.status(200).json({
+          order: committed.order,
+          subOrders: committed.subOrders,
+          idempotentReplay: true,
+          trackingToken:
+            committed.order.trackingToken ||
+            signScopedCapabilityToken(
+              'ORDER_TRACK',
+              { orderNumber: committed.order.orderNumber, phone: committed.order.phone },
+              30 * 86400
+            ),
         });
+        return;
+      }
+
+      // Persist scoped idempotency record & timed inventory reservations (now that parent order row exists in SQL)
+      store.sql.saveIdempotencyRecord({
+        scopeKey,
+        idemKey: cleanIdemKey,
+        requestHash,
+        orderId: committed.order.id,
+        createdAt: nowIso,
+      });
+
+      for (const r of committed.reservationInputs) {
+        store.sql.recordInventoryReservation({
+          id: generateSecureId('rsv'),
+          orderId: committed.order.id,
+          productId: r.productId,
+          variantId: r.variantId,
+          quantity: r.quantity,
+          ttlMinutes: 30,
+        });
+      }
+
+      // B15: Initiate external online payment session AFTER committing local order/reservation
+      let paymentRedirectUrl: string | undefined;
+      if (paymentMethod !== 'COD') {
+        const appBaseUrl =
+          process.env.APP_URL?.trim() ||
+          preSnap.seoConfig?.canonicalBaseUrl?.trim() ||
+          'https://baharimart.com';
+        try {
+          const paymentRes = await payment.initiatePayment({
+            orderId: committed.order.id,
+            orderNumber: committed.order.orderNumber,
+            amountBdt: committed.order.totalPayableBdt,
+            customerName: customerName.trim(),
+            customerPhone: check.normalizedPhone,
+            customerEmail: email?.trim() || undefined,
+            customerAddress: effectiveAddress,
+            customerDivision: effectiveDivision,
+            method: paymentMethod,
+            sandboxMode: gatewayConfig.sandboxMode,
+            appBaseUrl,
+          });
+
+          paymentRedirectUrl = paymentRes.redirectUrl;
+          store.mutate((draft) => {
+            const ord = draft.orders.find((o) => o.id === committed.order.id);
+            if (ord) {
+              ord.gatewayRef = paymentRes.gatewayRef;
+            }
+            const tx = draft.transactions.find((t) => t.orderId === committed.order.id);
+            if (tx) {
+              tx.reference = paymentRes.gatewayRef;
+            }
+          });
+          committed.order.gatewayRef = paymentRes.gatewayRef;
+
+          store.sql.upsertPaymentIntent({
+            id: generateSecureId('pi'),
+            orderId: committed.order.id,
+            orderNumber: committed.order.orderNumber,
+            gateway: paymentMethod,
+            environment: paymentEnv,
+            gatewayPaymentId: paymentRes.gatewayPaymentId || paymentRes.gatewayRef,
+            amountBdt: committed.order.totalPayableBdt,
+            currency: 'BDT',
+            status: 'INITIATED',
+            verifiedTrxId: null,
+            rawVerificationJson: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        } catch (gwErr) {
+          releaseUnpaidOrderReservation(committed.order.orderNumber, 'FAILED');
+          res.status(502).json({
+            error:
+              gwErr instanceof Error
+                ? gwErr.message
+                : 'Payment gateway could not initialize checkout session.',
+          });
+          return;
+        }
       }
 
       cache.invalidatePrefix('catalog:');
       notifications.queueOrderConfirmation(
-        result.order.orderNumber,
-        result.order.phone,
-        result.order.totalPayableBdt
+        committed.order.orderNumber,
+        committed.order.phone,
+        committed.order.totalPayableBdt
       );
-      // LOW-04: Dispatch webhooks strictly through the persistent job queue (no duplicate fire-and-forget)
-      queue.enqueue('DISPATCH_WEBHOOK', `wh:created:${result.order.orderNumber}`, {
+      queue.enqueue('DISPATCH_WEBHOOK', `wh:created:${committed.order.orderNumber}`, {
         eventName: 'order.created',
         data: {
-          orderNumber: result.order.orderNumber,
-          totalPayableBdt: result.order.totalPayableBdt,
-          paymentMethod: result.order.paymentMethod,
-          paymentStatus: result.order.paymentStatus,
-          division: result.order.division,
+          orderNumber: committed.order.orderNumber,
+          totalPayableBdt: committed.order.totalPayableBdt,
+          paymentMethod: committed.order.paymentMethod,
+          paymentStatus: committed.order.paymentStatus,
+          division: committed.order.division,
         },
       });
 
       res.status(201).json({
-        ...result,
-        ...(paymentRes.redirectUrl ? { paymentRedirectUrl: paymentRes.redirectUrl } : {}),
+        order: committed.order,
+        subOrders: committed.subOrders,
+        trackingToken: committed.order.trackingToken,
+        ...(paymentRedirectUrl ? { paymentRedirectUrl } : {}),
       });
     } catch (err) {
+      if (err instanceof Error && err.message === 'IDEMPOTENCY_CONFLICT') {
+        res.status(409).json({
+          error: 'Idempotency key has already been used with a different checkout payload.',
+        });
+        return;
+      }
       res.status(400).json({ error: err instanceof Error ? err.message : 'Order creation failed' });
     }
   });
 
   // ---------------------------------------------------------------------------
-  // Real Server-Side Payment Gateway Callbacks & Verification (CRIT-01)
+  // Real Server-Side Payment Gateway Callbacks & Verification (CRIT-01, A09, B13)
   // ---------------------------------------------------------------------------
   const urlEncodedParser = express.urlencoded({ extended: false, limit: '64kb' });
 
@@ -1202,21 +1545,31 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.redirect(302, `/track?orderNumber=${encodeURIComponent(order.orderNumber)}&paid=1`);
       return;
     }
-    res.json({ ok: true, orderNumber: order.orderNumber, paymentStatus: 'PAID' });
+    res.json({
+      ok: true,
+      orderNumber: order.orderNumber,
+      paymentStatus: finalized.order?.paymentStatus || 'PAID',
+    });
   };
 
-  router.post('/payments/sslcommerz/ipn', urlEncodedParser, (req, res) => {
-    void handleSslCommerzCallback(req, res, false);
-  });
-  router.post('/payments/sslcommerz/success', urlEncodedParser, (req, res) => {
-    void handleSslCommerzCallback(req, res, true);
-  });
+  router.post(
+    '/payments/sslcommerz/ipn',
+    urlEncodedParser,
+    asyncHandler((req, res) => handleSslCommerzCallback(req, res, false))
+  );
+  router.post(
+    '/payments/sslcommerz/success',
+    urlEncodedParser,
+    asyncHandler((req, res) => handleSslCommerzCallback(req, res, true))
+  );
   router.post('/payments/sslcommerz/fail', urlEncodedParser, (req, res) => {
     const tranId = String(req.body?.tran_id || '').trim();
+    if (tranId) releaseUnpaidOrderReservation(tranId, 'FAILED');
     res.redirect(302, `/track?orderNumber=${encodeURIComponent(tranId)}&payment=failed`);
   });
   router.post('/payments/sslcommerz/cancel', urlEncodedParser, (req, res) => {
     const tranId = String(req.body?.tran_id || '').trim();
+    if (tranId) releaseUnpaidOrderReservation(tranId, 'CANCELLED');
     res.redirect(302, `/track?orderNumber=${encodeURIComponent(tranId)}&payment=cancelled`);
   });
 
@@ -1228,11 +1581,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.status(400).json({ error: 'Missing bKash paymentID.' });
       return;
     }
+    const intent = store.sql.findPaymentIntentByOrderOrGatewayId(undefined, paymentId);
     if (status && status !== 'success') {
+      if (intent) {
+        releaseUnpaidOrderReservation(intent.orderNumber, status === 'cancel' ? 'CANCELLED' : 'FAILED');
+      }
       res.redirect(302, `/track?payment=${encodeURIComponent(status)}`);
       return;
     }
-    const intent = store.sql.findPaymentIntentByOrderOrGatewayId(undefined, paymentId);
     if (!intent || intent.gateway !== 'BKASH') {
       res.status(404).json({ error: 'Matching bKash payment intent not found.' });
       return;
@@ -1263,14 +1619,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.redirect(302, `/track?orderNumber=${encodeURIComponent(order.orderNumber)}&paid=1`);
       return;
     }
-    res.json({ ok: true, orderNumber: order.orderNumber, paymentStatus: 'PAID' });
+    res.json({
+      ok: true,
+      orderNumber: order.orderNumber,
+      paymentStatus: finalized.order?.paymentStatus || 'PAID',
+    });
   };
-  router.get('/payments/bkash/callback', (req, res) => {
-    void handleBkashCallback(req, res);
-  });
-  router.post('/payments/bkash/callback', (req, res) => {
-    void handleBkashCallback(req, res);
-  });
+  router.get('/payments/bkash/callback', asyncHandler(handleBkashCallback));
+  router.post('/payments/bkash/callback', asyncHandler(handleBkashCallback));
 
   const handleNagadCallback = async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1310,52 +1666,203 @@ export function createApiRouter(deps: ApiDependencies): Router {
       res.redirect(302, `/track?orderNumber=${encodeURIComponent(order.orderNumber)}&paid=1`);
       return;
     }
-    res.json({ ok: true, orderNumber: order.orderNumber, paymentStatus: 'PAID' });
+    res.json({
+      ok: true,
+      orderNumber: order.orderNumber,
+      paymentStatus: finalized.order?.paymentStatus || 'PAID',
+    });
   };
-  router.get('/payments/nagad/callback', (req, res) => {
-    void handleNagadCallback(req, res);
-  });
-  router.post('/payments/nagad/callback', (req, res) => {
-    void handleNagadCallback(req, res);
-  });
+  router.get('/payments/nagad/callback', asyncHandler(handleNagadCallback));
+  router.post('/payments/nagad/callback', asyncHandler(handleNagadCallback));
 
+  // C03: Public Order Tracking with scoped capability token support & strict field projection
   router.get('/orders/track', trackRateLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const orderNumber = typeof req.query.orderNumber === 'string' ? req.query.orderNumber.trim().toUpperCase() : '';
     const phoneRaw = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+    const tokenRaw = typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
-    if (!orderNumber || !phoneRaw) {
-      res.status(400).json({ error: 'Order number and phone number are required.' });
+    if (!orderNumber || (!phoneRaw && !tokenRaw)) {
+      res.status(400).json({ error: 'Order number and phone number (or tracking token) are required.' });
       return;
     }
 
     const db = store.snapshot();
     const order = db.orders.find((o) => o.orderNumber.toUpperCase() === orderNumber);
-    const phoneCheck = validateBdPhone(phoneRaw);
+    let authorized = false;
 
-    // Uniform 404 prevents order-number existence oracle (HIGH-06 / enumeration defense)
-    if (!order || !phoneCheck.valid || phoneCheck.normalized !== order.phone) {
-      res.status(404).json({ error: 'Order not found or phone number does not match.' });
+    if (order && tokenRaw) {
+      const claims = verifyScopedCapabilityToken(tokenRaw, 'ORDER_TRACK');
+      if (claims && claims.orderNumber?.toUpperCase() === order.orderNumber.toUpperCase()) {
+        authorized = true;
+      }
+    }
+    if (order && !authorized && phoneRaw) {
+      const phoneCheck = validateBdPhone(phoneRaw);
+      if (phoneCheck.valid && phoneCheck.normalized === order.phone) {
+        authorized = true;
+      }
+    }
+
+    // Uniform 404 prevents order-number existence oracle (HIGH-06 / C03)
+    if (!order || !authorized) {
+      res.status(404).json({ error: 'Order not found or verification credentials do not match.' });
       return;
     }
 
-    const subOrders = db.subOrders.filter((s) => s.orderId === order.id);
-    const returns = db.returns.filter((r) => r.orderNumber === order.orderNumber);
-    res.json({ order, subOrders, returns });
+    // Strip internal commercial/admin fields from public tracking response
+    const { adminNotes: _omitAdminNotes, idempotencyKey: _omitIdem, ...publicOrder } = order;
+    const subOrders = db.subOrders
+      .filter((s) => s.orderId === order.id)
+      .map(
+        ({
+          commissionRatePct: _cRate,
+          commissionAmountBdt: _cAmt,
+          netSellerPayoutBdt: _netPay,
+          ...publicSub
+        }) => publicSub
+      );
+    const returns = db.returns
+      .filter((r) => r.orderNumber === order.orderNumber)
+      .map(({ customerPhone: _cp, ...publicRet }) => publicRet);
+
+    res.json({ order: publicOrder, subOrders, returns });
   });
 
-  // Server-verified Instant Digital & E-Book Download Endpoint
+  // D04: Admin binary digital asset upload (PDF, EPUB, ZIP, DOCX, XLSX, TXT) with SHA-256 verification
+  const ALLOWED_DIGITAL_EXTS = new Set(['.pdf', '.epub', '.zip', '.docx', '.xlsx', '.txt']);
+  router.post(
+    '/admin/products/:productId/digital-asset',
+    express.json({ limit: '15mb' }),
+    requirePermission('commerce.write'),
+    (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { productId } = req.params;
+      const body = (req.body || {}) as {
+        variantId?: string;
+        fileName?: string;
+        mimeType?: string;
+        dataBase64?: string;
+        version?: string;
+      };
+
+      const db = store.snapshot();
+      const product = db.products.find((p) => p.id === productId);
+      if (!product) {
+        res.status(404).json({ error: 'Product not found' });
+        return;
+      }
+      const variant = product.variants.find((v) => v.id === body.variantId);
+      if (!variant) {
+        res.status(400).json({ error: 'Valid variantId is required' });
+        return;
+      }
+      if (!body.dataBase64 || typeof body.dataBase64 !== 'string') {
+        res.status(400).json({ error: 'Base64 file payload (dataBase64) is required' });
+        return;
+      }
+
+      const safeFile = sanitizeDownloadFilename(body.fileName || `${variant.sku}.pdf`);
+      const ext = path.extname(safeFile).toLowerCase();
+      if (!ALLOWED_DIGITAL_EXTS.has(ext)) {
+        res.status(400).json({
+          error: `Unsupported digital asset file type (${ext}). Allowed: PDF, EPUB, ZIP, DOCX, XLSX, TXT.`,
+        });
+        return;
+      }
+
+      const cleanB64 = body.dataBase64.replace(/^data:[^;]+;base64,/, '');
+      const buf = Buffer.from(cleanB64, 'base64');
+      if (buf.length === 0 || buf.length > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Digital asset size must be between 1 byte and 10 MB' });
+        return;
+      }
+
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      const relPath = path.join(
+        'private-digital-assets',
+        product.id,
+        `${variant.id}-${Date.now()}-${safeFile}`
+      );
+      const absPath = storage.resolveSafePath(relPath);
+      fs.mkdirSync(path.dirname(absPath), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(absPath, buf, { mode: 0o600 });
+
+      const nowIso = new Date().toISOString();
+      const assetRow = {
+        id: generateSecureId('dga'),
+        productId: product.id,
+        variantId: variant.id,
+        storageRelPath: relPath,
+        originalFilename: safeFile,
+        mimeType: (body.mimeType || 'application/octet-stream').trim(),
+        byteSize: buf.length,
+        sha256,
+        version: (body.version || 'v1').trim(),
+        uploadedBy: req.auth?.staffName || req.auth?.email || 'admin',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.sql.upsertDigitalAsset(assetRow);
+      store.mutate((draft) => {
+        const p = draft.products.find((item) => item.id === product.id);
+        const v = p?.variants.find((item) => item.id === variant.id);
+        if (v) {
+          v.downloadFileName = safeFile;
+          v.fileSizeMb = Number(Math.max(0.1, buf.length / (1024 * 1024)).toFixed(2));
+        }
+      });
+
+      recordActivity(
+        req,
+        'UPLOAD',
+        'digital_asset',
+        `Uploaded binary digital asset ${safeFile} (${buf.length} bytes, sha256:${sha256.slice(0, 12)})`,
+        product.id
+      );
+      res.status(201).json({
+        asset: {
+          id: assetRow.id,
+          productId: assetRow.productId,
+          variantId: assetRow.variantId,
+          originalFilename: assetRow.originalFilename,
+          mimeType: assetRow.mimeType,
+          byteSize: assetRow.byteSize,
+          sha256: assetRow.sha256,
+          version: assetRow.version,
+        },
+      });
+    }
+  );
+
+  // Server-verified Instant Digital & E-Book Download Endpoint (D04, C03)
   router.get('/orders/:orderNumber/downloads/:itemId', trackRateLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const orderNumber = req.params.orderNumber.trim().toUpperCase();
     const itemId = decodeURIComponent(req.params.itemId || '').trim();
     const phoneRaw = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
+    const tokenRaw = typeof req.query.token === 'string' ? req.query.token.trim() : '';
 
     const db = store.snapshot();
     const order = db.orders.find((o) => o.orderNumber.toUpperCase() === orderNumber);
-    const phoneCheck = validateBdPhone(phoneRaw);
-    if (!order || !phoneCheck.valid || phoneCheck.normalized !== order.phone) {
-      res.status(404).json({ error: 'Order not found or verified mobile number does not match.' });
+    let authorized = false;
+
+    if (order && tokenRaw) {
+      const cap =
+        verifyScopedCapabilityToken(tokenRaw, 'DIGITAL_DOWNLOAD') ||
+        verifyScopedCapabilityToken(tokenRaw, 'ORDER_TRACK');
+      if (cap && cap.orderNumber?.toUpperCase() === order.orderNumber.toUpperCase()) {
+        authorized = true;
+      }
+    }
+    if (order && !authorized && phoneRaw) {
+      const phoneCheck = validateBdPhone(phoneRaw);
+      if (phoneCheck.valid && phoneCheck.normalized === order.phone) {
+        authorized = true;
+      }
+    }
+    if (!order || !authorized) {
+      res.status(404).json({ error: 'Order not found or verified credentials do not match.' });
       return;
     }
 
@@ -1374,6 +1881,29 @@ export function createApiRouter(deps: ApiDependencies): Router {
     );
     if (!deliverable || !deliverable.unlocked) {
       res.status(404).json({ error: 'Unlocked digital deliverable not found for this order' });
+      return;
+    }
+
+    // D04: Serve real uploaded binary asset when present in SQL digital_assets
+    const binaryAsset = store.sql.getDigitalAsset(deliverable.productId, deliverable.variantId);
+    if (binaryAsset) {
+      const assetPath = storage.resolveSafePath(binaryAsset.storageRelPath);
+      if (fs.existsSync(assetPath)) {
+        const safeBinaryName = sanitizeDownloadFilename(binaryAsset.originalFilename);
+        res.setHeader('Content-Type', binaryAsset.mimeType || 'application/octet-stream');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Asset-SHA256', binaryAsset.sha256);
+        res.setHeader('Content-Disposition', `attachment; filename="${safeBinaryName}"`);
+        fs.createReadStream(assetPath).pipe(res);
+        return;
+      }
+    }
+
+    if (process.env.NODE_ENV === 'production') {
+      res.status(409).json({
+        error:
+          'Binary digital file is not yet uploaded for this product. Please contact BahariMart support.',
+      });
       return;
     }
 
@@ -2209,15 +2739,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const grossSalesBdt = validSubOrders.reduce((sum, s) => sum + s.subtotalBdt, 0);
     const totalCommissionBdt = validSubOrders.reduce((sum, s) => sum + s.commissionAmountBdt, 0);
 
-    // Strictly count DELIVERED + PAID sub-orders past return holdback window
+    // Strictly count DELIVERED + real PAID sub-orders past return holdback window (B04, B10)
+    // PAID_SANDBOX orders are NEVER eligible for real vendor disbursement.
     const eligibleForPayout = mySubOrders.filter((s) => {
       if (s.status !== 'DELIVERED') return false;
       const parent = orderById.get(s.orderId);
       if (!parent) return false;
-      if (parent.paymentStatus !== 'PAID' && parent.paymentStatus !== 'PAID_SANDBOX') {
+      if (parent.paymentStatus !== 'PAID') {
         return false;
       }
-      const deliveredAtMs = Date.parse(s.updatedAt || s.createdAt) || nowMs;
+      const deliveredAtMs = Date.parse(s.deliveredAt || s.updatedAt || s.createdAt) || nowMs;
       return nowMs - deliveredAtMs >= holdMs;
     });
 
@@ -2792,6 +3323,17 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const canSystem = hasPerm(req, 'system.manage');
     const canIntegrations = hasPerm(req, 'integrations.manage');
 
+    const pageParam = req.query.page !== undefined ? Math.max(1, Number(req.query.page) || 1) : null;
+    const limitParam =
+      req.query.limit !== undefined ? Math.min(200, Math.max(1, Number(req.query.limit) || 50)) : null;
+    const paginate = <T,>(arr: T[]): T[] => {
+      if (pageParam === null && limitParam === null) return arr;
+      const p = pageParam ?? 1;
+      const l = limitParam ?? 50;
+      const start = (p - 1) * l;
+      return arr.slice(start, start + l);
+    };
+
     res.json({
       metrics: {
         gmvBdt,
@@ -2802,16 +3344,27 @@ export function createApiRouter(deps: ApiDependencies): Router {
         pendingReturns: db.returns.filter((r) => r.status === 'PENDING').length,
         pendingJobs: db.jobs.filter((j) => j.status === 'PENDING').length,
       },
-      products: canCommerce ? db.products : [],
+      ...(pageParam !== null || limitParam !== null
+        ? {
+            pagination: {
+              page: pageParam ?? 1,
+              limit: limitParam ?? 50,
+              totalProducts: db.products.length,
+              totalOrders: db.orders.length,
+              totalCustomers: db.customers.length,
+            },
+          }
+        : {}),
+      products: canCommerce ? paginate(db.products) : [],
       sellers: canMarketplace || canCommerce ? db.sellers : [],
       customers: canCommerce
-        ? db.customers.map((c) => ({
+        ? paginate(db.customers).map((c) => ({
             ...c,
             customerCode: c.customerCode || c.phone,
             hasPassword: db.customerCredentials.some((cred) => cred.customerPhone === c.phone),
           }))
         : [],
-      orders: canCommerce ? db.orders : [],
+      orders: canCommerce ? paginate(db.orders) : [],
       subOrders: canCommerce ? db.subOrders : [],
       returns: canCommerce ? db.returns : [],
       settlements: canFinance || canMarketplace ? db.settlements : [],
@@ -2866,6 +3419,29 @@ export function createApiRouter(deps: ApiDependencies): Router {
       fraudTrustedPhones: canCommerce ? db.fraudTrustedPhones : [],
       fraudRules: canCommerce || canSystem ? db.fraudRules : null,
       bundleOffers: canMarketing || canCommerce ? db.bundleOffers : [],
+    });
+  });
+
+  // F03: Operational metrics endpoint for monitoring & SLO verification
+  router.get('/admin/metrics', requirePermission('system.manage'), (_req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const db = store.snapshot();
+    res.json({
+      timestamp: new Date().toISOString(),
+      uptimeSeconds: Math.round(process.uptime()),
+      dbRevision: store.sql.getRevision(),
+      counts: {
+        products: db.products.length,
+        sellers: db.sellers.length,
+        orders: db.orders.length,
+        subOrders: db.subOrders.length,
+        orderItemsSql: store.sql.countOrderItems(),
+        ledgerEntries: store.sql.listLedgerEntries(1000).length,
+        pendingJobs: db.jobs.filter((j) => j.status === 'PENDING').length,
+        failedJobs: db.jobs.filter((j) => j.status === 'FAILED').length,
+        auditLogsTotal: store.sql.countAuditLogs(),
+      },
+      cache: cache.stats(),
     });
   });
 
@@ -2993,11 +3569,26 @@ export function createApiRouter(deps: ApiDependencies): Router {
   router.patch('/admin/settlements/:settlementId', requirePermission('finance.manage'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { settlementId } = req.params;
+    const { externalReference } = (req.body || {}) as { externalReference?: string };
+    const cleanRef = typeof externalReference === 'string' ? externalReference.trim() : '';
+    if (process.env.NODE_ENV === 'production' && cleanRef.length < 4) {
+      res.status(400).json({
+        error: 'External bank/MFS disbursement reference (externalReference) is required in production.',
+      });
+      return;
+    }
     try {
       const updated = store.mutate((draft) => {
         const stl = draft.settlements.find((s) => s.id === settlementId);
         if (!stl) throw new Error('Settlement record not found');
         if (stl.status === 'PAID') throw new Error('Settlement is already marked PAID');
+        const payoutRef = cleanRef || stl.bankOrWalletRef;
+        if (
+          cleanRef &&
+          draft.transactions.some((t) => t.type === 'SETTLEMENT' && t.reference === cleanRef)
+        ) {
+          throw new Error('Duplicate external disbursement reference already recorded.');
+        }
         stl.status = 'PAID';
         stl.paidAt = new Date().toISOString();
         draft.transactions.unshift({
@@ -3009,10 +3600,31 @@ export function createApiRouter(deps: ApiDependencies): Router {
           feeBdt: 0,
           netAmountBdt: stl.amountBdt,
           status: 'CLEARED',
-          reference: stl.bankOrWalletRef,
-          note: `Disbursed vendor settlement to ${stl.sellerName}`,
+          reference: payoutRef,
+          note: `Disbursed vendor settlement to ${stl.sellerName} (Ref: ${payoutRef})`,
           createdAt: stl.paidAt,
         });
+        const amountPoisha = bdtToPoisha(stl.amountBdt);
+        if (amountPoisha > 0) {
+          store.sql.appendBalancedLedgerJournal(`jrn:stl:${stl.id}`, [
+            {
+              accountCode: 'SELLER_PAYABLE',
+              direction: 'DEBIT',
+              amountPoisha,
+              sellerId: stl.sellerId,
+              referenceId: payoutRef,
+              memo: `Vendor payout disbursed to ${stl.sellerName}`,
+            },
+            {
+              accountCode: 'CASH_BANK_DISBURSEMENT',
+              direction: 'CREDIT',
+              amountPoisha,
+              sellerId: stl.sellerId,
+              referenceId: payoutRef,
+              memo: `Bank/MFS outflow for settlement ${stl.id}`,
+            },
+          ]);
+        }
         return stl;
       });
       recordActivity(req, 'UPDATE', 'settlement', `Disbursed ৳${updated.amountBdt} to ${updated.sellerName}`, updated.id);
@@ -3023,6 +3635,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
+  // B07, B12, D13: Partial sub-order refund with scoped digital revocation & balanced ledger reversal
   router.patch('/admin/returns/:returnId', requirePermission('commerce.write'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { returnId } = req.params;
@@ -3050,19 +3663,36 @@ export function createApiRouter(deps: ApiDependencies): Router {
           sub.status = 'REFUNDED';
           sub.updatedAt = ret.resolvedAt;
           if (order) {
-            order.paymentStatus = 'REFUNDED';
-            order.paidAmountBdt = 0;
+            const siblingSubs = draft.subOrders.filter((s) => s.orderId === order.id);
+            const allRefundedOrCancelled = siblingSubs.every(
+              (s) => s.status === 'REFUNDED' || s.status === 'CANCELLED'
+            );
+            const nextPaid = Math.max(0, (order.paidAmountBdt ?? 0) - ret.refundAmountBdt);
+            order.paidAmountBdt = nextPaid;
+            order.paymentStatus =
+              allRefundedOrCancelled || nextPaid === 0 ? 'REFUNDED' : 'PARTIAL_PAID';
+
+            // Revoke ONLY digital deliverables & license keys belonging to the refunded sub-order
+            const refundedProductKeys = new Set(
+              sub.items.map((item) => `${item.productId}::${item.variantId}`)
+            );
+            const refundedProductIds = new Set(sub.items.map((item) => item.productId));
             if (Array.isArray(order.digitalDeliverables)) {
               for (const dl of order.digitalDeliverables) {
-                dl.unlocked = false;
+                if (refundedProductKeys.has(`${dl.productId}::${dl.variantId}`)) {
+                  dl.unlocked = false;
+                }
               }
             }
             for (const lk of draft.licenseKeys) {
-              if (lk.orderNumber === order.orderNumber) lk.status = 'REVOKED';
+              if (lk.orderNumber === order.orderNumber && refundedProductIds.has(lk.productId)) {
+                lk.status = 'REVOKED';
+              }
             }
+
             draft.transactions.unshift({
               id: generateSecureId('tx'),
-              txNumber: `TX-REF-${order.orderNumber}`,
+              txNumber: `TX-REF-${order.orderNumber}-${ret.id.slice(-6).toUpperCase()}`,
               orderId: order.id,
               orderNumber: order.orderNumber,
               gatewayMethod: order.paymentMethod,
@@ -3075,8 +3705,59 @@ export function createApiRouter(deps: ApiDependencies): Router {
               note: `Approved return refund for ${sub.subOrderNumber}`,
               createdAt: ret.resolvedAt,
             });
+
+            const refundPoisha = bdtToPoisha(Math.max(0, ret.refundAmountBdt));
+            if (refundPoisha > 0) {
+              const commPoisha = Math.min(
+                refundPoisha,
+                bdtToPoisha(Math.max(0, sub.commissionAmountBdt))
+              );
+              const sellerDebitPoisha = refundPoisha - commPoisha;
+              const postings: Array<{
+                accountCode: string;
+                direction: 'DEBIT' | 'CREDIT';
+                amountPoisha: number;
+                sellerId?: string | null;
+                orderId?: string | null;
+                referenceId?: string | null;
+                memo: string;
+              }> = [];
+              if (sellerDebitPoisha > 0) {
+                postings.push({
+                  accountCode: 'SELLER_PAYABLE',
+                  direction: 'DEBIT',
+                  amountPoisha: sellerDebitPoisha,
+                  sellerId: sub.sellerId,
+                  orderId: order.id,
+                  referenceId: ret.id,
+                  memo: `Vendor refund reversal for ${sub.subOrderNumber}`,
+                });
+              }
+              if (commPoisha > 0) {
+                postings.push({
+                  accountCode: 'PLATFORM_COMMISSION_REVENUE',
+                  direction: 'DEBIT',
+                  amountPoisha: commPoisha,
+                  sellerId: sub.sellerId,
+                  orderId: order.id,
+                  referenceId: ret.id,
+                  memo: `Commission refund reversal for ${sub.subOrderNumber}`,
+                });
+              }
+              postings.push({
+                accountCode: 'CUSTOMER_REFUND_PAYABLE',
+                direction: 'CREDIT',
+                amountPoisha: refundPoisha,
+                sellerId: sub.sellerId,
+                orderId: order.id,
+                referenceId: ret.id,
+                memo: `Customer refund approved for ${sub.subOrderNumber}`,
+              });
+              store.sql.appendBalancedLedgerJournal(`jrn:ref:${ret.id}`, postings);
+            }
+
             order.timeline.push({
-              status: 'REFUNDED',
+              status: allRefundedOrCancelled ? 'REFUNDED' : 'PARTIAL_REFUNDED',
               note: `Refund of ৳${ret.refundAmountBdt} approved for ${sub.subOrderNumber}`,
               at: ret.resolvedAt,
             });
@@ -3095,6 +3776,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   });
 
+  // B08, B10: Enforce authoritative order state machine & set immutable deliveredAt
   router.patch('/admin/orders/:orderId/status', requirePermission('commerce.write'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { orderId } = req.params;
@@ -3121,6 +3803,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const nowIso = new Date().toISOString();
         const relatedSubs = draft.subOrders.filter((s) => s.orderId === order.id);
         for (const sub of relatedSubs) {
+          assertOrderStatusTransition(sub.status, status as OrderStatus);
+        }
+        for (const sub of relatedSubs) {
           if (
             applySubOrderInventoryTransition(
               draft.products,
@@ -3132,6 +3817,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
             inventoryChanged = true;
           }
           sub.status = status as typeof sub.status;
+          if (status === 'DELIVERED' && !sub.deliveredAt) {
+            sub.deliveredAt = nowIso;
+          }
           sub.updatedAt = nowIso;
         }
         if (status === 'DELIVERED' && order.paymentStatus === 'PENDING_COD') {
@@ -3166,10 +3854,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
       recordActivity(req, 'UPDATE', 'order', `Updated order ${result.order.orderNumber} status -> ${status}`, result.order.id);
       res.json(result);
     } catch (err) {
-      res.status(404).json({ error: err instanceof Error ? err.message : 'Order status update failed' });
+      const msg = err instanceof Error ? err.message : 'Order status update failed';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
     }
   });
 
+  // D11: Require explicit valid seller on import (never silently assign unknown seller IDs)
   router.post(
     '/admin/import/woocommerce',
     express.json({ limit: '10mb' }),
@@ -3183,10 +3873,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
       try {
         const db = store.snapshot();
-        const targetSeller =
-          db.sellers.find((s) => s.id === (targetSellerId || 'seller-dhaka-naturals')) || db.sellers[0];
+        const requestedId = typeof targetSellerId === 'string' ? targetSellerId.trim() : '';
+        if (process.env.NODE_ENV === 'production' && !requestedId) {
+          res.status(400).json({ error: 'targetSellerId is required for catalog imports in production.' });
+          return;
+        }
+        const targetSeller = requestedId
+          ? db.sellers.find((s) => s.id === requestedId)
+          : db.sellers.find((s) => s.id === 'seller-dhaka-naturals') || db.sellers[0];
         if (!targetSeller) {
-          res.status(400).json({ error: 'No target seller available' });
+          res.status(400).json({ error: 'Specified targetSellerId does not exist.' });
           return;
         }
 
@@ -3240,10 +3936,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
         }
 
         const db = store.snapshot();
-        const targetSeller =
-          db.sellers.find((s) => s.id === (targetSellerId || 'seller-dhaka-naturals')) || db.sellers[0];
+        const requestedId = typeof targetSellerId === 'string' ? targetSellerId.trim() : '';
+        if (process.env.NODE_ENV === 'production' && !requestedId) {
+          res.status(400).json({ error: 'targetSellerId is required for catalog imports in production.' });
+          return;
+        }
+        const targetSeller = requestedId
+          ? db.sellers.find((s) => s.id === requestedId)
+          : db.sellers.find((s) => s.id === 'seller-dhaka-naturals') || db.sellers[0];
         if (!targetSeller) {
-          res.status(400).json({ error: 'No target seller available' });
+          res.status(400).json({ error: 'Specified targetSellerId does not exist.' });
           return;
         }
 
@@ -3324,7 +4026,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
   });
 
   registerAdminCrudRoutes(router, { store, cache, requireRole, requirePermission, recordActivity });
-  registerCustomerRoutes(router, { store, requireRole, requirePermission, recordActivity });
+  registerCustomerRoutes(router, { store, storage, requireRole, requirePermission, recordActivity });
   registerProductCatalogCrudRoutes(router, { store, cache, requireRole, requirePermission });
   registerCourierRoutes(router, { store, storage, requireRole, requirePermission });
   registerCourierDashboardRoutes(router, { store, requireRole, requirePermission });

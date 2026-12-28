@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import { ArrowUp, MessageCircle, ShoppingBag, X } from 'lucide-react';
 import { isVariantUnlimitedStock, type Language, type ProductRecord } from './shared/commerce';
 import {
@@ -30,24 +39,63 @@ import { api, type PublicStudioPayload } from './lib/api';
 import { AppLink } from './components/AppLink';
 import { Header } from './components/Header';
 import { StorefrontView } from './components/StorefrontView';
-import { ArchivePageView } from './components/ArchivePageView';
-import { ProductPageView } from './components/ProductPageView';
-import {
-  BlogArchiveView,
-  DynamicPageView,
-  OffersPublicView,
-  PostDetailView,
-} from './components/CmsPublicViews';
-import { CartCheckoutDrawer } from './components/CartCheckoutDrawer';
-import { CheckoutPageView } from './components/CheckoutPageView';
-import { TrackOrderView } from './components/TrackOrderView';
-import { CustomerDashboardView } from './components/CustomerDashboardView';
-import { SellerWorkspace } from './components/SellerWorkspace';
-import { AdminWorkspace } from './components/AdminWorkspace';
 import { CompareProvider } from './components/CompareContext';
 import { WishlistProvider, useWishlist } from './components/WishlistContext';
-import { WishlistDrawer } from './components/WishlistDrawer';
 import { MobileBottomNav } from './components/MobileBottomNav';
+
+// E01 / E04: Route-level code splitting keeps storefront entry lean (<200 KB gzip)
+// and isolates heavy admin/seller/checkout/geo modules and admin assets.
+const ArchivePageView = lazy(() =>
+  import('./components/ArchivePageView').then((m) => ({ default: m.ArchivePageView }))
+);
+const ProductPageView = lazy(() =>
+  import('./components/ProductPageView').then((m) => ({ default: m.ProductPageView }))
+);
+const BlogArchiveView = lazy(() =>
+  import('./components/CmsPublicViews').then((m) => ({ default: m.BlogArchiveView }))
+);
+const DynamicPageView = lazy(() =>
+  import('./components/CmsPublicViews').then((m) => ({ default: m.DynamicPageView }))
+);
+const OffersPublicView = lazy(() =>
+  import('./components/CmsPublicViews').then((m) => ({ default: m.OffersPublicView }))
+);
+const PostDetailView = lazy(() =>
+  import('./components/CmsPublicViews').then((m) => ({ default: m.PostDetailView }))
+);
+const CartCheckoutDrawer = lazy(() =>
+  import('./components/CartCheckoutDrawer').then((m) => ({ default: m.CartCheckoutDrawer }))
+);
+const CheckoutPageView = lazy(() =>
+  import('./components/CheckoutPageView').then((m) => ({ default: m.CheckoutPageView }))
+);
+const TrackOrderView = lazy(() =>
+  import('./components/TrackOrderView').then((m) => ({ default: m.TrackOrderView }))
+);
+const CustomerDashboardView = lazy(() =>
+  import('./components/CustomerDashboardView').then((m) => ({ default: m.CustomerDashboardView }))
+);
+const SellerWorkspace = lazy(() =>
+  import('./components/SellerWorkspace').then((m) => ({ default: m.SellerWorkspace }))
+);
+const AdminWorkspace = lazy(() =>
+  import('./components/AdminWorkspace').then((m) => ({ default: m.AdminWorkspace }))
+);
+const WishlistDrawer = lazy(() =>
+  import('./components/WishlistDrawer').then((m) => ({ default: m.WishlistDrawer }))
+);
+
+function RouteLoadingFallback({ lang }: { lang: Language }) {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="min-h-[45vh] flex items-center justify-center px-4 py-16 text-xs text-zinc-500"
+    >
+      {lang === 'bn' ? 'লোড হচ্ছে...' : 'Loading...'}
+    </div>
+  );
+}
 
 const EMPTY_CMS: PublicCmsPayload = {
   tags: [],
@@ -156,15 +204,32 @@ function AppShell() {
         api.getPublicCms(),
         api.getPublicStudio().catch(() => null),
       ]);
-      setAllProducts(allRes.items);
-      setCategories(catRes.categories);
-      setSellers(sellerRes.sellers);
-      setCms(cmsRes);
-      if (studioRes) setPublicStudio(studioRes);
+      let mergedCatalog = allRes.items;
+      const loadedIds = new Set(mergedCatalog.map((p) => p.id));
+
+      // D01: Hydrate stored cart SKUs beyond initial catalog page via POST /catalog/products/by-ids
       if (!cartHydratedRef.current) {
         const storedEntries = loadStoredCartEntries();
         if (storedEntries.length > 0) {
-          setCart(reconcileStoredCartWithCatalog(storedEntries, allRes.items));
+          const missingIds = Array.from(
+            new Set(
+              storedEntries
+                .map((e) => e.productId)
+                .filter((id) => Boolean(id) && !loadedIds.has(id))
+            )
+          );
+          if (missingIds.length > 0) {
+            try {
+              const extraRes = await api.getProductsByIds(missingIds);
+              if (extraRes.items.length > 0) {
+                mergedCatalog = [...mergedCatalog, ...extraRes.items];
+                extraRes.items.forEach((p) => loadedIds.add(p.id));
+              }
+            } catch {
+              // Fall back to loaded catalog if extra hydration temporarily fails
+            }
+          }
+          setCart(reconcileStoredCartWithCatalog(storedEntries, mergedCatalog));
         }
         cartHydratedRef.current = true;
       } else {
@@ -175,10 +240,15 @@ function AppShell() {
               variantId: l.variantId,
               quantity: l.quantity,
             })),
-            allRes.items
+            mergedCatalog
           )
         );
       }
+      setAllProducts(mergedCatalog);
+      setCategories(catRes.categories);
+      setSellers(sellerRes.sellers);
+      setCms(cmsRes);
+      if (studioRes) setPublicStudio(studioRes);
     } catch (err) {
       setCatalogError(err instanceof Error ? err.message : 'Unable to load catalog');
     } finally {
@@ -189,6 +259,27 @@ function AppShell() {
   useEffect(() => {
     void fetchCatalog();
   }, [fetchCatalog]);
+
+  // D01: Hydrate PDP product directly by slug when navigating to an SKU outside the first catalog page
+  useEffect(() => {
+    if (route.kind !== 'product' || !route.slug) return;
+    if (allProducts.some((p) => p.slug === route.slug || p.id === route.slug)) return;
+    let cancelled = false;
+    void api
+      .getProductBySlug(route.slug)
+      .then((res) => {
+        if (cancelled || !res.product) return;
+        setAllProducts((prev) =>
+          prev.some((p) => p.id === res.product.id) ? prev : [...prev, res.product]
+        );
+      })
+      .catch(() => {
+        // ProductPageView renders its 404 state when slug does not exist
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [route, allProducts]);
 
   useEffect(() => {
     if (!cartHydratedRef.current) return;
@@ -483,12 +574,14 @@ function AppShell() {
 
   if (route.kind === 'admin') {
     return (
-      <AdminWorkspace
-        activeTab={route.tab}
-        onCatalogMutated={() => void fetchCatalog()}
-        onStudioPublished={() => void refreshStudio()}
-        onNavigate={navigate}
-      />
+      <Suspense fallback={<RouteLoadingFallback lang={lang} />}>
+        <AdminWorkspace
+          activeTab={route.tab}
+          onCatalogMutated={() => void fetchCatalog()}
+          onStudioPublished={() => void refreshStudio()}
+          onNavigate={navigate}
+        />
+      </Suspense>
     );
   }
 
@@ -562,6 +655,12 @@ function AppShell() {
         style={studioStyleVars}
         className="min-h-screen flex flex-col bg-[#FAF8F3] text-[#232930]"
       >
+        <a
+          href="#main-content"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-md focus:bg-[#05211F] focus:text-white focus:text-xs focus:font-semibold"
+        >
+          {lang === 'bn' ? 'মূল বিষয়বস্তুতে যান' : 'Skip to main content'}
+        </a>
         <Header
           route={route}
           onNavigate={navigate}
@@ -582,7 +681,7 @@ function AppShell() {
           categories={categories}
         />
 
-      <div className="flex-1">
+      <div id="main-content" className="flex-1">
         {route.kind === 'home' && (
           <StorefrontView
             lang={lang}
@@ -607,127 +706,129 @@ function AppShell() {
           />
         )}
 
-        {isArchiveRoute && (
-          <ArchivePageView
-            route={route}
-            lang={lang}
-            onToggleLang={setLang}
-            allProducts={allProducts}
-            categories={categories}
-            sellers={sellers}
-            cms={cms}
-            loading={loadingCatalog}
-            recentlyAddedKey={recentlyAddedKey}
-            onNavigate={navigate}
-            onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
-            onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
-          />
-        )}
+        <Suspense fallback={<RouteLoadingFallback lang={lang} />}>
+          {isArchiveRoute && (
+            <ArchivePageView
+              route={route}
+              lang={lang}
+              onToggleLang={setLang}
+              allProducts={allProducts}
+              categories={categories}
+              sellers={sellers}
+              cms={cms}
+              loading={loadingCatalog}
+              recentlyAddedKey={recentlyAddedKey}
+              onNavigate={navigate}
+              onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
+              onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
+            />
+          )}
 
-        {route.kind === 'product' && (
-          <ProductPageView
-            slug={route.slug}
-            lang={lang}
-            onToggleLang={setLang}
-            allProducts={allProducts}
-            categories={categories}
-            sellers={sellers}
-            offers={cms.offers}
-            loading={loadingCatalog}
-            recentlyAddedKey={recentlyAddedKey}
-            cartCount={totalBagCount}
-            onOpenCart={() => setCartOpen(true)}
-            onNavigate={navigate}
-            onAddToCart={addToCart}
-            onBuyNow={handleBuyNow}
-            onOrderSuccess={handleOrderSuccess}
-            publicStudio={publicStudio}
-          />
-        )}
+          {route.kind === 'product' && (
+            <ProductPageView
+              slug={route.slug}
+              lang={lang}
+              onToggleLang={setLang}
+              allProducts={allProducts}
+              categories={categories}
+              sellers={sellers}
+              offers={cms.offers}
+              loading={loadingCatalog}
+              recentlyAddedKey={recentlyAddedKey}
+              cartCount={totalBagCount}
+              onOpenCart={() => setCartOpen(true)}
+              onNavigate={navigate}
+              onAddToCart={addToCart}
+              onBuyNow={handleBuyNow}
+              onOrderSuccess={handleOrderSuccess}
+              publicStudio={publicStudio}
+            />
+          )}
 
-        {route.kind === 'blog' && (
-          <BlogArchiveView
-            lang={lang}
-            onToggleLang={setLang}
-            categories={categories}
-            cms={cms}
-            onNavigate={navigate}
-          />
-        )}
+          {route.kind === 'blog' && (
+            <BlogArchiveView
+              lang={lang}
+              onToggleLang={setLang}
+              categories={categories}
+              cms={cms}
+              onNavigate={navigate}
+            />
+          )}
 
-        {route.kind === 'post' && (
-          <PostDetailView
-            slug={route.slug}
-            lang={lang}
-            onToggleLang={setLang}
-            categories={categories}
-            cms={cms}
-            allProducts={allProducts}
-            sellers={sellers}
-            recentlyAddedKey={recentlyAddedKey}
-            onNavigate={navigate}
-            onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
-            onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
-          />
-        )}
+          {route.kind === 'post' && (
+            <PostDetailView
+              slug={route.slug}
+              lang={lang}
+              onToggleLang={setLang}
+              categories={categories}
+              cms={cms}
+              allProducts={allProducts}
+              sellers={sellers}
+              recentlyAddedKey={recentlyAddedKey}
+              onNavigate={navigate}
+              onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
+              onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
+            />
+          )}
 
-        {route.kind === 'page' && (
-          <DynamicPageView
-            slug={route.slug}
-            lang={lang}
-            onToggleLang={setLang}
-            categories={categories}
-            cms={cms}
-            onNavigate={navigate}
-            publicStudio={publicStudio}
-          />
-        )}
+          {route.kind === 'page' && (
+            <DynamicPageView
+              slug={route.slug}
+              lang={lang}
+              onToggleLang={setLang}
+              categories={categories}
+              cms={cms}
+              onNavigate={navigate}
+              publicStudio={publicStudio}
+            />
+          )}
 
-        {route.kind === 'offers' && (
-          <OffersPublicView
-            lang={lang}
-            onToggleLang={setLang}
-            categories={categories}
-            cms={cms}
-            onNavigate={navigate}
-            onApplyPromoCode={handleClaimPromoCode}
-          />
-        )}
+          {route.kind === 'offers' && (
+            <OffersPublicView
+              lang={lang}
+              onToggleLang={setLang}
+              categories={categories}
+              cms={cms}
+              onNavigate={navigate}
+              onApplyPromoCode={handleClaimPromoCode}
+            />
+          )}
 
-        {route.kind === 'checkout' && (
-          <CheckoutPageView
-            lang={lang}
-            cart={cart}
-            offers={cms.offers}
-            onOpenCart={() => setCartOpen(true)}
-            onClearCart={() => setCart([])}
-            onOrderSuccess={handleOrderSuccess}
-            onNavigate={navigate}
-            publicStudio={publicStudio}
-            preferredPromo={claimedPromo}
-          />
-        )}
+          {route.kind === 'checkout' && (
+            <CheckoutPageView
+              lang={lang}
+              cart={cart}
+              offers={cms.offers}
+              onOpenCart={() => setCartOpen(true)}
+              onClearCart={() => setCart([])}
+              onOrderSuccess={handleOrderSuccess}
+              onNavigate={navigate}
+              publicStudio={publicStudio}
+              preferredPromo={claimedPromo}
+            />
+          )}
 
-        {route.kind === 'track' && (
-          <TrackOrderView lang={lang} initialLookup={trackLookup} />
-        )}
+          {route.kind === 'track' && (
+            <TrackOrderView lang={lang} initialLookup={trackLookup} />
+          )}
 
-        {route.kind === 'account' && (
-          <CustomerDashboardView
-            lang={lang}
-            initialTab={route.tab}
-            initialPhone={route.phone}
-            allProducts={allProducts}
-            onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
-            onOpenCart={() => setCartOpen(true)}
-            onApplyPromoCode={handleClaimPromoCode}
-            onNavigate={navigate}
-          />
-        )}
+          {route.kind === 'account' && (
+            <CustomerDashboardView
+              lang={lang}
+              initialTab={route.tab}
+              initialPhone={route.phone}
+              allProducts={allProducts}
+              onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
+              onOpenCart={() => setCartOpen(true)}
+              onApplyPromoCode={handleClaimPromoCode}
+              onNavigate={navigate}
+            />
+          )}
 
-        {route.kind === 'seller' && (
-          <SellerWorkspace onCatalogMutated={() => void fetchCatalog()} />
-        )}
+          {route.kind === 'seller' && (
+            <SellerWorkspace onCatalogMutated={() => void fetchCatalog()} />
+          )}
+        </Suspense>
       </div>
 
       {/* Minimal 4-Column Footer */}
@@ -992,31 +1093,39 @@ function AppShell() {
         </div>
       </footer>
 
-      <CartCheckoutDrawer
-        open={cartOpen}
-        onClose={() => setCartOpen(false)}
-        lang={lang}
-        cart={cart}
-        offers={cms.offers}
-        onUpdateQty={updateCartQty}
-        onRemoveItem={removeCartItem}
-        onClearCart={() => setCart([])}
-        onOrderSuccess={handleOrderSuccess}
-        onNavigate={navigate}
-        onOpenFullCheckout={handleProceedToCheckout}
-        publicStudio={publicStudio}
-        preferredPromo={claimedPromo}
-      />
+      {cartOpen && (
+        <Suspense fallback={null}>
+          <CartCheckoutDrawer
+            open={cartOpen}
+            onClose={() => setCartOpen(false)}
+            lang={lang}
+            cart={cart}
+            offers={cms.offers}
+            onUpdateQty={updateCartQty}
+            onRemoveItem={removeCartItem}
+            onClearCart={() => setCart([])}
+            onOrderSuccess={handleOrderSuccess}
+            onNavigate={navigate}
+            onOpenFullCheckout={handleProceedToCheckout}
+            publicStudio={publicStudio}
+            preferredPromo={claimedPromo}
+          />
+        </Suspense>
+      )}
 
-      <WishlistDrawer
-        open={wishlistOpen}
-        onClose={() => setWishlistOpen(false)}
-        lang={lang}
-        products={allProducts}
-        onNavigate={navigate}
-        onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
-        onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
-      />
+      {wishlistOpen && (
+        <Suspense fallback={null}>
+          <WishlistDrawer
+            open={wishlistOpen}
+            onClose={() => setWishlistOpen(false)}
+            lang={lang}
+            products={allProducts}
+            onNavigate={navigate}
+            onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}
+            onBuyNow={(prod, varId) => handleBuyNow(prod, varId, 1)}
+          />
+        </Suspense>
+      )}
 
       <MobileBottomNav
         route={route}

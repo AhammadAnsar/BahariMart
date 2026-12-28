@@ -254,24 +254,38 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
       res.status(400).json({ error: 'Subject and campaign message are required' });
       return;
     }
+    const emailWebhookUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
     const nowIso = new Date().toISOString();
     const campaign = store.mutate((draft) => {
       const activeCount = draft.newsletterSubscribers.filter((s) => s.status === 'SUBSCRIBED').length;
+      const status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT' = !sendNow
+        ? 'DRAFT'
+        : emailWebhookUrl
+          ? 'SENT'
+          : 'QUEUED_PROVIDER_REQUIRED';
       const rec = {
         id: `nl-${Date.now().toString(36)}`,
         subject: subject.trim().slice(0, 140),
         previewText: (previewText || '').trim().slice(0, 180),
         bodyText: bodyText.trim().slice(0, 4000),
-        status: sendNow ? ('SENT' as const) : ('DRAFT' as const),
+        status,
         recipientCount: activeCount,
-        sentAt: sendNow ? nowIso : null,
+        sentAt: status === 'SENT' ? nowIso : null,
         createdAt: nowIso,
       };
       draft.newsletterCampaigns.unshift(rec);
       return rec;
     });
-    recordActivity(req, 'CREATE', 'newsletter', `Created newsletter campaign "${campaign.subject}"`, campaign.id);
-    res.status(201).json({ newsletterCampaign: campaign });
+    recordActivity(req, 'CREATE', 'newsletter', `Created newsletter campaign "${campaign.subject}" (${campaign.status})`, campaign.id);
+    res.status(201).json({
+      newsletterCampaign: campaign,
+      ...(campaign.status === 'QUEUED_PROVIDER_REQUIRED'
+        ? {
+            warning:
+              'EMAIL_WEBHOOK_URL is not configured on the server; campaign saved as QUEUED_PROVIDER_REQUIRED instead of sent.',
+          }
+        : {}),
+    });
   });
 
   // Public Google Merchant Feed XML (MED-10: never trust req.get('host'))
@@ -284,7 +298,7 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
       'https://baharimart.com';
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=600');
-    res.send(generateGoogleMerchantFeedXml(baseUrl.replace(/\/+$/, ''), db.products));
+    res.send(generateGoogleMerchantFeedXml(baseUrl.replace(/\/+$/, ''), db.products, db.sellers));
   });
 
   // ---------------------------------------------------------------------------
@@ -406,9 +420,12 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
     res.json({
       audit,
       previews: {
-        sitemapXml: generateSitemapXml(db.seoConfig.canonicalBaseUrl, db.products, db.posts, db.pages, topicSlugs),
+        sitemapXml: generateSitemapXml(db.seoConfig.canonicalBaseUrl, db.products, db.posts, db.pages, topicSlugs, {
+          sellers: db.sellers,
+          categories: db.categories,
+        }),
         robotsTxt: generateRobotsTxt(db.seoConfig.canonicalBaseUrl, db.seoConfig),
-        llmsTxt: generateLlmsTxt(db.seoConfig.canonicalBaseUrl, db.products, db.posts, db.pages, db.seoConfig),
+        llmsTxt: generateLlmsTxt(db.seoConfig.canonicalBaseUrl, db.products, db.posts, db.pages, db.seoConfig, db.sellers),
       },
     });
   });

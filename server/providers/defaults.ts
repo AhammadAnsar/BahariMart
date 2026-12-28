@@ -78,7 +78,7 @@ export class BilingualCatalogSearchProvider implements ISearchProvider {
   searchProducts(products: ProductRecord[], input: SearchQueryInput) {
     const query = (input.query ?? '').trim();
     const page = Math.max(1, input.page ?? 1);
-    const limit = Math.min(48, Math.max(1, input.limit ?? 12));
+    const limit = Math.min(200, Math.max(1, input.limit ?? 24));
 
     let filtered = products.filter((p) => p.active);
 
@@ -192,16 +192,17 @@ export class BdPaymentGatewayProvider implements IPaymentProvider {
 export class BdCourierLogisticsProvider implements ILogisticsProvider {
   public readonly driverName = 'bd-courier-steadfast-pathao';
 
-  createConsignment(input: {
+  createConsignment(_input: {
     subOrderNumber: string;
     division: string;
     recipientName: string;
     phone: string;
   }) {
-    const isDhaka = input.division.startsWith('Dhaka');
-    const courierName = isDhaka ? 'Pathao Parcel Express' : 'Steadfast Nationwide Courier';
-    const trackingCode = `${isDhaka ? 'PTH' : 'STF'}-${Math.floor(100000 + Math.random() * 899999)}`;
-    return { courierName, trackingCode };
+    // D05: Never fabricate fake tracking codes at checkout before real courier booking.
+    return {
+      courierName: 'Pending Courier Dispatch',
+      trackingCode: '',
+    };
   }
 }
 
@@ -271,9 +272,10 @@ export class PersistentJobQueueProvider implements IJobQueueProvider {
 
     for (const job of candidates) {
       try {
-        if (this.executeJob) {
-          await this.executeJob(job);
+        if (!this.executeJob) {
+          throw new Error(`No job worker registered to execute job type "${job.type}"`);
         }
+        await this.executeJob(job);
         if (this.atomicHooks) {
           this.atomicHooks.finalize(job.id, 'COMPLETED', null);
         } else {

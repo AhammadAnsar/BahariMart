@@ -31,7 +31,8 @@ export type BackgroundJobType =
   | 'REINDEX_PRODUCT_SEARCH'
   | 'SYNC_COURIER_STATUS'
   | 'SETTLEMENT_DISBURSEMENT'
-  | 'DISPATCH_WEBHOOK';
+  | 'DISPATCH_WEBHOOK'
+  | 'RELEASE_EXPIRED_RESERVATIONS';
 
 export interface BackgroundJobRecord {
   id: string;

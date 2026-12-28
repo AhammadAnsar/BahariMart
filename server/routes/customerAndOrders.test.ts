@@ -119,7 +119,7 @@ test('Vendor-scoped Order IDs, Admin Order Detail actions, and Customer Dashboar
       `Expected ${placed.order.orderNumber} to start with ${expectedPrefix}`
     );
     assert.match(placed.order.orderNumber, /^BM[A-Z]{2}-\d{4}\d{3,}$/);
-    assert.equal(placed.order.customerId, '01911223344');
+    assert.match(placed.order.customerId, /^cust-[a-f0-9]+$/);
 
     // Place a second order for the same vendor in the same month -> sequence increments by +1
     const placeRes2 = await fetch(`${baseUrl}/api/v1/orders`, {

@@ -23,6 +23,8 @@ import {
   normalizeSteadfastPhone,
 } from '../../src/shared/courierDashboard';
 import { applySubOrderInventoryTransition } from '../../src/shared/inventoryLifecycle';
+import { bdtToPoisha } from '../../src/shared/money';
+import { canAdvanceCourierStatus } from '../../src/shared/orderStateMachine';
 import type { PermissionKey } from '../../src/shared/financeAndAccess';
 import type { AuthenticatedRequest, requireRole as RequireRoleFn } from '../auth/security';
 import type { CommerceStore } from '../db/store';
@@ -215,26 +217,24 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
           ? body.event_id.trim().slice(0, 64)
           : '';
 
-    // LOW-05: Replay / duplicate webhook event protection
+    // B14: Atomic duplicate protection + state mutation inside a single SQL transaction
     const eventKey = sha256Hex(
       `${slug}:${consignmentId}:${invoiceRef}:${trackingCode}:${rawStatus}:${trackingMessage}:${eventTimestamp}`
     );
-    if (!store.sql.recordProcessedWebhookEvent(eventKey, `courier:${slug}`)) {
-      res.status(200).json({
-        status: 'success',
-        duplicate: true,
-        message: 'Webhook event already processed.',
-        courier: courier.slug,
-      });
-      return;
-    }
 
     const nowIso = new Date().toISOString();
     const mappedSubOrderStatus = mapSteadfastWebhookStatusToFulfillment(rawStatus);
 
     const updatedOrderNumbers: string[] = [];
+    let isDuplicate = false;
+    let ignoredRegression = false;
 
     store.mutate((draft) => {
+      if (!store.sql.recordProcessedWebhookEvent(eventKey, `courier:${slug}`)) {
+        isDuplicate = true;
+        return;
+      }
+
       const targetCourier = draft.couriers.find((c) => c.id === courier.id);
       if (targetCourier) {
         targetCourier.lastSignalReceivedAt = nowIso;
@@ -243,13 +243,34 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
         targetCourier.updatedAt = nowIso;
       }
 
-      // Sync dispatch record if matched
+      // Scope dispatch lookup strictly to this courier provider when available (D06)
       const dispatch = draft.courierDispatches.find(
         (d) =>
-          (consignmentId && d.consignmentId === consignmentId) ||
-          (trackingCode && d.trackingCode === trackingCode) ||
-          (invoiceRef && (d.orderNumber === invoiceRef || d.subOrderNumber === invoiceRef))
+          (d.courierId === courier.id || d.courierSlug === courier.slug) &&
+          ((consignmentId && d.consignmentId === consignmentId) ||
+            (trackingCode && d.trackingCode === trackingCode) ||
+            (invoiceRef && (d.subOrderNumber === invoiceRef || d.orderNumber === invoiceRef)))
       );
+
+      // Sync sub-order, inventory lifecycle, and split-vendor COD financial ledger (B06, D06)
+      const matchedSub = draft.subOrders.find(
+        (s) =>
+          (dispatch && s.id === dispatch.subOrderId) ||
+          (trackingCode && s.trackingCode && s.trackingCode === trackingCode) ||
+          (invoiceRef && s.subOrderNumber === invoiceRef) ||
+          (invoiceRef &&
+            s.orderNumber === invoiceRef &&
+            draft.subOrders.filter((x) => x.orderNumber === invoiceRef && x.fulfillmentType !== 'DIGITAL')
+              .length === 1)
+      );
+
+      if (matchedSub && mappedSubOrderStatus) {
+        if (!canAdvanceCourierStatus(matchedSub.status, mappedSubOrderStatus)) {
+          ignoredRegression = true;
+          return;
+        }
+      }
+
       if (dispatch) {
         dispatch.status = rawStatus;
         if (mappedSubOrderStatus === 'DELIVERED') {
@@ -257,14 +278,6 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
         }
         dispatch.updatedAt = nowIso;
       }
-
-      // Sync sub-order, inventory lifecycle, and COD financial ledger if matched (LOW-05)
-      const matchedSub = draft.subOrders.find(
-        (s) =>
-          (dispatch && s.id === dispatch.subOrderId) ||
-          (trackingCode && s.trackingCode === trackingCode) ||
-          (invoiceRef && (s.subOrderNumber === invoiceRef || s.orderNumber === invoiceRef))
-      );
 
       if (matchedSub) {
         if (mappedSubOrderStatus && matchedSub.status !== mappedSubOrderStatus) {
@@ -275,33 +288,129 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
             mappedSubOrderStatus
           );
           matchedSub.status = mappedSubOrderStatus;
+          if (mappedSubOrderStatus === 'DELIVERED' && !matchedSub.deliveredAt) {
+            matchedSub.deliveredAt = nowIso;
+          }
           matchedSub.updatedAt = nowIso;
         }
         const order = draft.orders.find((o) => o.id === matchedSub.orderId);
         if (order) {
-          if (mappedSubOrderStatus === 'DELIVERED' && order.paymentStatus === 'PENDING_COD') {
-            order.paymentStatus = 'PAID';
-            order.paidAmountBdt = order.totalPayableBdt;
-            const pendingCodTx = draft.transactions.find(
-              (t) => t.orderId === order.id && t.type === 'COD_PENDING' && t.status === 'PENDING'
+          if (
+            mappedSubOrderStatus === 'DELIVERED' &&
+            order.paymentMethod === 'COD' &&
+            (order.paymentStatus === 'PENDING_COD' || order.paymentStatus === 'PARTIAL_PAID')
+          ) {
+            // B06: Reconcile ONLY this sub-order's COD share; parent becomes PAID only once all physical sub-orders are delivered
+            const physicalSubs = draft.subOrders.filter(
+              (s) => s.orderId === order.id && s.fulfillmentType !== 'DIGITAL' && s.status !== 'CANCELLED'
             );
-            if (pendingCodTx) {
-              pendingCodTx.status = 'CLEARED';
-              pendingCodTx.note = `COD collected & reconciled via ${courier.name} webhook (${rawStatus})`;
-            } else {
+            const allPhysicalDelivered =
+              physicalSubs.length > 0 && physicalSubs.every((s) => s.status === 'DELIVERED');
+            const subMerchandiseNet = Math.max(0, matchedSub.subtotalBdt - matchedSub.promoShareBdt);
+            const alreadyCollectedForSub = matchedSub.codCollectedBdt ?? 0;
+            const incrementalCollected = Math.max(0, subMerchandiseNet - alreadyCollectedForSub);
+            matchedSub.codCollectedBdt = subMerchandiseNet;
+
+            const prevPaid = order.paidAmountBdt ?? 0;
+            const nextPaid = allPhysicalDelivered
+              ? order.totalPayableBdt
+              : Math.min(order.totalPayableBdt, prevPaid + incrementalCollected);
+            const deltaBdt = Math.max(0, nextPaid - prevPaid);
+            order.paidAmountBdt = nextPaid;
+            order.paymentStatus =
+              allPhysicalDelivered || nextPaid >= order.totalPayableBdt ? 'PAID' : 'PARTIAL_PAID';
+
+            if (deltaBdt > 0) {
+              const deltaPoisha = bdtToPoisha(deltaBdt);
+              const commPoisha = Math.min(deltaPoisha, bdtToPoisha(matchedSub.commissionAmountBdt));
+              const sellerNetPoisha = Math.max(0, deltaPoisha - commPoisha);
+              const refCode = consignmentId || trackingCode || matchedSub.subOrderNumber;
+              const memoText = `COD collected via ${courier.name} for ${matchedSub.subOrderNumber}`;
+              const postings: Array<{
+                accountCode: string;
+                direction: 'DEBIT' | 'CREDIT';
+                amountPoisha: number;
+                sellerId?: string | null;
+                orderId?: string | null;
+                referenceId?: string | null;
+                memo: string;
+              }> = [
+                {
+                  accountCode: `COURIER_RECEIVABLE:${courier.slug}`,
+                  direction: 'DEBIT',
+                  amountPoisha: deltaPoisha,
+                  sellerId: matchedSub.sellerId,
+                  orderId: order.id,
+                  referenceId: refCode,
+                  memo: memoText,
+                },
+              ];
+              if (commPoisha > 0) {
+                postings.push({
+                  accountCode: 'PLATFORM_COMMISSION_REVENUE',
+                  direction: 'CREDIT',
+                  amountPoisha: commPoisha,
+                  sellerId: matchedSub.sellerId,
+                  orderId: order.id,
+                  referenceId: refCode,
+                  memo: `Commission for ${matchedSub.subOrderNumber}`,
+                });
+              }
+              if (sellerNetPoisha > 0) {
+                postings.push({
+                  accountCode: `SELLER_PAYABLE:${matchedSub.sellerId}`,
+                  direction: 'CREDIT',
+                  amountPoisha: sellerNetPoisha,
+                  sellerId: matchedSub.sellerId,
+                  orderId: order.id,
+                  referenceId: refCode,
+                  memo: `Net vendor payable for ${matchedSub.subOrderNumber}`,
+                });
+              }
+              store.sql.appendBalancedLedgerJournal(
+                `jrn-cod-${matchedSub.id}-${Date.now().toString(36)}`,
+                postings
+              );
+            }
+
+            if (order.paymentStatus === 'PAID') {
+              const pendingCodTx = draft.transactions.find(
+                (t) => t.orderId === order.id && t.type === 'COD_PENDING' && t.status === 'PENDING'
+              );
+              if (pendingCodTx) {
+                pendingCodTx.status = 'CLEARED';
+                pendingCodTx.note = `COD fully collected & reconciled via ${courier.name} webhook (${rawStatus})`;
+              } else {
+                draft.transactions.unshift({
+                  id: `tx-cod-${Date.now().toString(36)}`,
+                  txNumber: `TX-${order.orderNumber}-COD`,
+                  orderId: order.id,
+                  orderNumber: order.orderNumber,
+                  gatewayMethod: 'COD',
+                  type: 'CHARGE',
+                  amountBdt: deltaBdt || order.totalPayableBdt,
+                  feeBdt: 0,
+                  netAmountBdt: deltaBdt || order.totalPayableBdt,
+                  status: 'CLEARED',
+                  reference: consignmentId || trackingCode || matchedSub.subOrderNumber,
+                  note: `COD reconciled via ${courier.name} webhook (${rawStatus})`,
+                  createdAt: nowIso,
+                });
+              }
+            } else if (deltaBdt > 0) {
               draft.transactions.unshift({
-                id: `tx-cod-${Date.now().toString(36)}`,
-                txNumber: `TX-${order.orderNumber}-COD`,
+                id: `tx-cod-${Date.now().toString(36)}-${matchedSub.id.slice(-4)}`,
+                txNumber: `TX-${matchedSub.subOrderNumber}-COD`,
                 orderId: order.id,
                 orderNumber: order.orderNumber,
                 gatewayMethod: 'COD',
                 type: 'CHARGE',
-                amountBdt: order.totalPayableBdt,
+                amountBdt: deltaBdt,
                 feeBdt: 0,
-                netAmountBdt: order.totalPayableBdt,
+                netAmountBdt: deltaBdt,
                 status: 'CLEARED',
-                reference: consignmentId || trackingCode || order.orderNumber,
-                note: `COD reconciled via ${courier.name} webhook (${rawStatus})`,
+                reference: consignmentId || trackingCode || matchedSub.subOrderNumber,
+                note: `Partial COD collected for ${matchedSub.subOrderNumber} via ${courier.name}`,
                 createdAt: nowIso,
               });
             }
@@ -318,9 +427,22 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
       }
     });
 
+    if (isDuplicate) {
+      res.status(200).json({
+        status: 'success',
+        duplicate: true,
+        message: 'Webhook event already processed.',
+        courier: courier.slug,
+      });
+      return;
+    }
+
     res.status(200).json({
       status: 'success',
-      message: 'Webhook received successfully.',
+      ...(ignoredRegression ? { ignoredOutOfOrder: true } : {}),
+      message: ignoredRegression
+        ? 'Ignored out-of-order courier status regression.'
+        : 'Webhook received successfully.',
       courier: courier.slug,
       receivedAt: nowIso,
       syncedOrders: updatedOrderNumbers,
@@ -838,8 +960,9 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
     async (req: AuthenticatedRequest, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
       const courierId = String(req.params.id || '').trim();
-      const { orderId, note, force } = (req.body || {}) as {
+      const { orderId, subOrderId, note, force } = (req.body || {}) as {
         orderId?: string;
+        subOrderId?: string;
         note?: string;
         force?: boolean;
       };
@@ -861,9 +984,10 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
         return;
       }
 
-      const subOrder =
-        db.subOrders.find((s) => s.orderId === order.id && s.fulfillmentType !== 'DIGITAL') ||
-        db.subOrders.find((s) => s.orderId === order.id);
+      const subOrder = subOrderId
+        ? db.subOrders.find((s) => s.id === subOrderId && s.orderId === order.id)
+        : db.subOrders.find((s) => s.orderId === order.id && s.fulfillmentType !== 'DIGITAL') ||
+          db.subOrders.find((s) => s.orderId === order.id);
 
       if (!subOrder) {
         res.status(400).json({ error: 'No dispatchable sub-order found for this order.' });
@@ -872,7 +996,9 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
 
       const existingActive = db.courierDispatches.find(
         (d) =>
-          (d.orderId === order.id || d.orderNumber === order.orderNumber) &&
+          (subOrderId
+            ? d.subOrderId === subOrder.id
+            : d.orderId === order.id || d.orderNumber === order.orderNumber) &&
           d.status.trim().toLowerCase() !== 'cancelled'
       );
       if (existingActive && !force) {
@@ -883,18 +1009,17 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
         return;
       }
 
-      const orderSubs = db.subOrders.filter((s) => s.orderId === order.id);
-      const physicalItems = orderSubs
-        .filter((s) => s.fulfillmentType !== 'DIGITAL')
-        .flatMap((s) => s.items);
-      const itemPool = physicalItems.length > 0 ? physicalItems : subOrder.items;
-      const itemDescription = itemPool
+      const orderSubs = db.subOrders.filter((s) => s.orderId === order.id && s.fulfillmentType !== 'DIGITAL');
+      const isMultiVendorPhysical = orderSubs.length > 1;
+      const itemPool = isMultiVendorPhysical ? subOrder.items : orderSubs.flatMap((s) => s.items);
+      const effectiveItemPool = itemPool.length > 0 ? itemPool : subOrder.items;
+      const itemDescription = effectiveItemPool
         .map((it) => `${it.titleEn} x${it.quantity}`)
         .join(', ')
         .slice(0, 220);
       const totalLot = Math.max(
         1,
-        itemPool.reduce((sum, it) => sum + it.quantity, 0)
+        effectiveItemPool.reduce((sum, it) => sum + it.quantity, 0)
       );
 
       const envOverrides = resolveCourierEnvOverrides(courier);
@@ -902,15 +1027,30 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
       const apiKey = (envOverrides.apiKey ?? '').trim() || decrypted.credentials.apiKey.trim();
       const secretKey =
         (envOverrides.secretKey ?? '').trim() || decrypted.credentials.secretKey.trim();
-      const codAmount =
-        order.paymentMethod === 'COD' && order.paymentStatus === 'PENDING_COD'
-          ? order.totalPayableBdt
-          : 0;
+      const isCodPending =
+        order.paymentMethod === 'COD' &&
+        (order.paymentStatus === 'PENDING_COD' || order.paymentStatus === 'PARTIAL_PAID');
+      const codAmount = isCodPending
+        ? isMultiVendorPhysical
+          ? Math.max(0, subOrder.subtotalBdt - subOrder.promoShareBdt)
+          : order.totalPayableBdt
+        : 0;
       const recipientPhone = normalizeSteadfastPhone(order.phone);
       const recipientAddress = `${order.address}, ${order.division}`.trim();
       const dispatchNote = courier.sendCustomerNotes
         ? (note || '').trim().slice(0, 240) || `Order ${order.orderNumber} (${order.division})`
         : '';
+
+      const canCallLiveSteadfast =
+        courier.providerType === 'steadfast' && courier.enabled && Boolean(apiKey && secretKey);
+
+      // D05: Never generate synthetic sandbox tracking numbers in production
+      if (process.env.NODE_ENV === 'production' && !canCallLiveSteadfast) {
+        res.status(400).json({
+          error: `Cannot dispatch via ${courier.name} in production without live enabled courier API credentials.`,
+        });
+        return;
+      }
 
       let mode: 'live' | 'sandbox' = 'sandbox';
       const numericCid = String(320000000 + Math.floor(Math.random() * 9999999));
@@ -921,12 +1061,12 @@ export function registerCourierRoutes(router: Router, deps: CourierRouteDeps): v
       let trackingCode = `${courier.slug.slice(0, 3).toUpperCase()}-${consignmentId.slice(-7)}`;
       let initialStatus = 'in_review';
 
-      if (courier.providerType === 'steadfast' && courier.enabled && apiKey && secretKey) {
+      if (canCallLiveSteadfast) {
         const urlCheck = validateOutboundCourierUrl(courier.apiBaseUrl, 'steadfast');
         if (urlCheck.valid) {
           try {
             const payload: Record<string, string | number> = {
-              invoice: order.orderNumber,
+              invoice: isMultiVendorPhysical ? subOrder.subOrderNumber : order.orderNumber,
               recipient_name: order.customerName,
               recipient_phone: recipientPhone,
               recipient_address: recipientAddress.slice(0, 250),

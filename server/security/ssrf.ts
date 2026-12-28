@@ -89,16 +89,30 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
   return true;
 }
 
+export type DnsLookupFn = (
+  hostname: string
+) => Promise<Array<{ address: string; family: number }>>;
+
+let customDnsLookupForTests: DnsLookupFn | null = null;
+
+/**
+ * Test-only hook allowing hermetic DNS resolution tests without hitting public DNS (C08, F04).
+ */
+export function setDnsLookupForTesting(fn: DnsLookupFn | null): void {
+  customDnsLookupForTests = fn;
+}
+
 export interface SafeOutboundUrlOptions {
   allowHttp?: boolean;
   allowedHosts?: string[];
   skipDnsLookup?: boolean;
+  dnsLookup?: DnsLookupFn;
 }
 
 export async function validateSafeOutboundUrlAsync(
   rawUrl: string,
   options: SafeOutboundUrlOptions = {}
-): Promise<{ valid: boolean; normalizedUrl: string; error?: string }> {
+): Promise<{ valid: boolean; normalizedUrl: string; resolvedIps?: string[]; error?: string }> {
   const trimmed = (rawUrl || '').trim();
   if (!trimmed) {
     return { valid: false, normalizedUrl: '', error: 'Outbound URL is required.' };
@@ -157,12 +171,17 @@ export async function validateSafeOutboundUrlAsync(
         error: 'Private, loopback, or link-local IP addresses are blocked.',
       };
     }
-    return { valid: true, normalizedUrl: parsed.toString() };
+    return { valid: true, normalizedUrl: parsed.toString(), resolvedIps: [hostname] };
   }
 
+  const resolvedIps: string[] = [];
   if (!options.skipDnsLookup) {
     try {
-      const records = await dns.lookup(hostname, { all: true, verbatim: true });
+      const resolver =
+        options.dnsLookup ||
+        customDnsLookupForTests ||
+        ((host: string) => dns.lookup(host, { all: true, verbatim: true }));
+      const records = await resolver(hostname);
       if (!records || records.length === 0) {
         return { valid: false, normalizedUrl: '', error: 'Hostname did not resolve.' };
       }
@@ -174,6 +193,7 @@ export async function validateSafeOutboundUrlAsync(
             error: `Hostname resolves to blocked private/internal IP address (${rec.address}).`,
           };
         }
+        resolvedIps.push(rec.address);
       }
     } catch {
       return {
@@ -184,27 +204,60 @@ export async function validateSafeOutboundUrlAsync(
     }
   }
 
-  return { valid: true, normalizedUrl: parsed.toString() };
+  return { valid: true, normalizedUrl: parsed.toString(), resolvedIps };
+}
+
+/**
+ * Reads an HTTP response body with a strict upper byte limit to prevent memory exhaustion (C08).
+ */
+export async function readBoundedResponseText(res: Response, maxBytes = 1024 * 1024): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new Error(`Outbound response exceeded maximum allowed size (${maxBytes} bytes).`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
 }
 
 /**
  * SSRF-hardened fetch wrapper: resolves DNS to reject private/metadata IPs
  * and disables HTTP redirects (`redirect: 'error'`) so 302 responses cannot
- * pivot into localhost or 169.254.169.254 (fixes HIGH-07).
+ * pivot into localhost or 169.254.169.254 (fixes HIGH-07 & C08).
  */
 export async function safeOutboundFetch(
   rawUrl: string,
   init: RequestInit = {},
-  options: SafeOutboundUrlOptions & { timeoutMs?: number } = {}
+  options: SafeOutboundUrlOptions & { timeoutMs?: number; maxResponseBytes?: number } = {}
 ): Promise<Response> {
   const check = await validateSafeOutboundUrlAsync(rawUrl, options);
   if (!check.valid) {
     throw new Error(check.error || 'Blocked unsafe outbound URL');
   }
   const timeoutMs = options.timeoutMs ?? 8000;
-  return fetch(check.normalizedUrl, {
+  const response = await fetch(check.normalizedUrl, {
     ...init,
     redirect: 'error',
     signal: init.signal ?? AbortSignal.timeout(timeoutMs),
   });
+  const maxBytes = options.maxResponseBytes ?? 2 * 1024 * 1024;
+  const contentLen = Number(response.headers.get('content-length') || 0);
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`Outbound response content-length (${contentLen}) exceeded limit (${maxBytes}).`);
+  }
+  return response;
 }

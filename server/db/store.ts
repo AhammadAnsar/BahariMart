@@ -127,6 +127,8 @@ export interface SubOrderRecord {
   courierName: string;
   trackingCode: string;
   items: VendorSubOrderQuote['items'];
+  deliveredAt?: string;
+  codCollectedBdt?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -155,6 +157,7 @@ export interface OrderRecord {
     | 'FAILED';
   paidAmountBdt?: number;
   gatewayRef: string;
+  trackingToken?: string;
   cartComposition?: CartComposition;
   physicalSubtotalBdt?: number;
   digitalSubtotalBdt?: number;
@@ -1894,10 +1897,46 @@ function buildInitialProductCatalogMeta(
   };
 }
 
+export function buildMinimalMasterState(): DatabaseState {
+  const seed = buildInitialSeedState();
+  const officialSeller =
+    seed.sellers.find((s) => s.id === 'seller-baharimart-official') || seed.sellers[0];
+  return {
+    ...seed,
+    sellers: officialSeller ? [officialSeller] : [],
+    sellerCredentials: [],
+    customers: [],
+    customerCredentials: [],
+    products: [],
+    orders: [],
+    subOrders: [],
+    transactions: [],
+    settlements: [],
+    returns: [],
+    reviews: [],
+    wishlists: [],
+    courierDispatches: [],
+    courierReturnRequests: [],
+    courierPickupRequests: [],
+    courierPayments: [],
+    campaigns: [],
+    socialPosts: [],
+    newsletterSubscribers: [],
+    newsletterCampaigns: [],
+    formSubmissions: [],
+    comments: [],
+    licenseKeys: [],
+    incompleteCheckouts: [],
+    jobs: [],
+    activityLogs: [],
+  };
+}
+
 export class CommerceStore {
   public readonly sql: SqlCommerceDatabase;
   private readonly legacyJsonPath: string;
   private state: DatabaseState;
+  private cachedRevision = 0;
   private pendingTelemetry: Array<{
     eventType: 'page_view' | 'product_view' | 'search' | 'add_to_cart' | 'checkout_start' | 'purchase';
     path?: string;
@@ -1913,6 +1952,7 @@ export class CommerceStore {
       : storage.resolveSafePath('baharimart.sqlite');
     this.sql = new SqlCommerceDatabase(sqlitePath);
     this.state = this.loadOrMigrate();
+    this.cachedRevision = this.sql.getRevision();
     this.flushTimer = setInterval(() => {
       try {
         this.flushBufferedCounters();
@@ -2451,6 +2491,11 @@ export class CommerceStore {
       return loaded;
     }
 
+    const isProd = process.env.NODE_ENV === 'production';
+    const allowDemoSeed = isProd
+      ? process.env.SEED_DEMO_DATA === 'true'
+      : process.env.SEED_DEMO_DATA !== 'false';
+
     // Check for legacy JSON data to migrate losslessly (storage dir first, then workspace 0/ only when using default storage)
     const defaultStoragePath = path.resolve(process.cwd(), process.env.STORAGE_DIR || './storage');
     const isDefaultStorage = path.dirname(this.legacyJsonPath) === defaultStoragePath;
@@ -2467,32 +2512,104 @@ export class CommerceStore {
       if (!parsed || !Array.isArray(parsed.products) || !Array.isArray(parsed.sellers)) {
         throw new Error(`Corrupted legacy database file at ${candidate}; refusing silent reset.`);
       }
-      this.ensureWxrCatalogSeed(parsed);
+      if (allowDemoSeed) {
+        this.ensureWxrCatalogSeed(parsed);
+      }
       this.sql.writeFullState(parsed);
-      return this.sql.readFullState(() => buildInitialSeedState());
+      return this.sql.readFullState(() => buildMinimalMasterState());
+    }
+
+    // D03: In production without SEED_DEMO_DATA=true, bootstrap clean master data only (zero fake orders/reviews/GMV)
+    if (!allowDemoSeed) {
+      const clean = buildMinimalMasterState();
+      this.sql.writeFullState(clean);
+      return this.sql.readFullState(() => buildMinimalMasterState());
     }
 
     const seeded = buildInitialSeedState();
     this.ensureWxrCatalogSeed(seeded);
     this.sql.writeFullState(seeded);
-    return this.sql.readFullState(() => buildInitialSeedState());
+    return this.sql.readFullState(() => buildMinimalMasterState());
   }
 
   public snapshot(): DatabaseState {
+    const liveRevision = this.sql.getRevision();
+    if (liveRevision !== this.cachedRevision) {
+      this.state = this.sql.readFullState(() => buildMinimalMasterState());
+      this.cachedRevision = liveRevision;
+    }
     return this.state;
   }
 
   /**
-   * Transactional ACID mutation: mutates an isolated clone, commits inside
-   * SQLite `BEGIN IMMEDIATE` (enforcing all SQL constraints), and swaps live
-   * state only upon commit. Any thrown error rolls back both SQL and memory.
+   * Transactional ACID mutation (A03): acquires SQLite `BEGIN IMMEDIATE`,
+   * reloads latest committed state if another instance advanced `store_meta.revision`,
+   * mutates an isolated clone, persists atomically, and updates revision before COMMIT.
+   * Eliminates cross-instance lost updates and guarantees full rollback on error.
    */
   public mutate<T>(fn: (draft: DatabaseState) => T): T {
-    const draft = structuredClone(this.state);
-    const result = fn(draft);
-    this.sql.writeFullState(draft);
-    this.state = draft;
-    return result;
+    return this.sql.inTransaction(() => {
+      const liveRevision = this.sql.getRevision();
+      if (liveRevision !== this.cachedRevision) {
+        this.state = this.sql.readFullState(() => buildMinimalMasterState());
+        this.cachedRevision = liveRevision;
+      }
+      const draft = structuredClone(this.state);
+      const result = fn(draft);
+      this.sql.writeFullState(draft);
+      this.state = draft;
+      this.cachedRevision = this.sql.getRevision();
+      return result;
+    });
+  }
+
+  /**
+   * Releases expired ACTIVE stock reservations for unpaid PAYMENT_PENDING orders (B13).
+   */
+  public releaseExpiredReservations(nowIso = new Date().toISOString()): {
+    releasedOrders: number;
+    releasedLines: number;
+  } {
+    const expired = this.sql.listExpiredActiveReservations(nowIso);
+    if (expired.length === 0) {
+      return { releasedOrders: 0, releasedLines: 0 };
+    }
+    const orderIds = Array.from(new Set(expired.map((r) => r.orderId)));
+    let releasedOrders = 0;
+    let releasedLines = 0;
+    this.mutate((draft) => {
+      for (const orderId of orderIds) {
+        const order = draft.orders.find((o) => o.id === orderId);
+        const orderReservations = expired.filter((r) => r.orderId === orderId);
+        if (!order || order.paymentStatus !== 'PAYMENT_PENDING') {
+          this.sql.updateOrderReservationsStatus(orderId, 'CONSUMED');
+          continue;
+        }
+        for (const resLine of orderReservations) {
+          const prod = draft.products.find((p) => p.id === resLine.productId);
+          const variant = prod?.variants.find((v) => v.id === resLine.variantId);
+          if (variant) {
+            variant.reservedStock = Math.max(0, variant.reservedStock - resLine.quantity);
+          }
+          releasedLines += 1;
+        }
+        order.paymentStatus = 'FAILED';
+        order.timeline.push({
+          status: 'PAYMENT_EXPIRED',
+          note: 'Unpaid payment reservation expired; held inventory released.',
+          at: nowIso,
+        });
+        for (const sub of draft.subOrders) {
+          if (sub.orderId === order.id && sub.status === 'PENDING') {
+            sub.status = 'CANCELLED';
+            sub.updatedAt = nowIso;
+          }
+        }
+        this.sql.updateOrderReservationsStatus(orderId, 'EXPIRED');
+        releasedOrders += 1;
+      }
+    });
+    return { releasedOrders, releasedLines };
   }
 
   /**
@@ -2556,9 +2673,13 @@ export class CommerceStore {
 
   public flushBufferedCounters(): void {
     if (this.pendingTelemetry.length === 0 && this.pendingRedirectHits.size === 0) return;
-    this.pendingTelemetry = [];
+    const batch = this.pendingTelemetry.splice(0, this.pendingTelemetry.length);
+    const redirectBatch = new Map(this.pendingRedirectHits);
     this.pendingRedirectHits.clear();
-    this.sql.writeFullState(this.state);
+    // E09: Lightweight row-level persistence — NEVER rewrite full commerce snapshot on telemetry flush
+    this.sql.appendTelemetryEventsBatch(batch);
+    this.sql.applyRedirectHitDeltas(redirectBatch);
+    this.sql.persistTelemetrySummaryOnly(this.state.telemetryStats);
   }
 
   public appendAuditLog(entry: {
@@ -2640,8 +2761,9 @@ export class CommerceStore {
     delete sanitizedNext.couriers;
     delete sanitizedNext.systemSettings;
 
+    // F02: Restore merges onto minimal master state (never resurrecting deleted demo products/orders)
     const merged = {
-      ...buildInitialSeedState(),
+      ...buildMinimalMasterState(),
       ...sanitizedNext,
       adminPasswordHash: preservedAdminHash,
       sellerCredentials: preservedSellerCreds,
@@ -2655,9 +2777,9 @@ export class CommerceStore {
       systemSettings: preservedSystemSettings,
     } as DatabaseState;
 
-    this.ensureWxrCatalogSeed(merged);
     this.sql.writeFullState(merged);
     this.state = merged;
+    this.cachedRevision = this.sql.getRevision();
     return this.state;
   }
 }

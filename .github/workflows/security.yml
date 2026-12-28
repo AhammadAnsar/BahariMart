@@ -13,32 +13,28 @@ permissions:
   contents: read
 
 jobs:
-  security-checks:
+  quality-and-security:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Setup Node.js 22 LTS
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: '22'
+          node-version: '22.22.0'
+          cache: 'npm'
 
-      - name: Install dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-fund
-          fi
+      - name: Deterministic locked install (npm ci)
+        run: npm ci --no-fund
 
-      - name: Check for forbidden committed artifacts or secrets
+      - name: Check for forbidden committed artifacts or hardcoded secrets
         run: |
-          if ls 0/baharimart-db.json public/assets/aistudio/*.xml *.sqlite 2>/dev/null; then
-            echo "ERROR: Sensitive database or public dump artifacts detected in repository!"
+          if ls 0/baharimart-db.json public/assets/aistudio/*.xml *.sqlite .env .env.production 2>/dev/null; then
+            echo "ERROR: Sensitive database, env, or dump artifacts detected in repository!"
             exit 1
           fi
-          if grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}" src/ server/ server.ts 2>/dev/null; then
+          if grep -rnE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|ghp_[0-9A-Za-z]{36}|sk-[0-9A-Za-z]{32,}" src/ server/ server.ts scripts/ 2>/dev/null; then
             echo "ERROR: Potential hardcoded secret detected!"
             exit 1
           fi
@@ -46,18 +42,37 @@ jobs:
       - name: Dependency vulnerability audit (high/critical gate)
         run: npm audit --audit-level=high
 
+      - name: Generate CycloneDX SBOM artifact
+        run: npm sbom --sbom-format cyclonedx > sbom-cyclonedx.json
+
       - name: TypeScript typecheck & lint
         run: npm run lint
 
-      - name: Production build check
-        run: npm run build
-
-      - name: Run unit & security regression test suite
+      - name: Production build & storefront JS bundle budget check
         run: |
-          npx --yes tsx --test \
-            server/security/remediation.test.ts \
-            server/routes/customerAndOrders.test.ts \
-            server/routes/productionReadiness.test.ts \
-            server/routes/unifiedAdmin.test.ts \
-            server/routes/courierRoutes.test.ts \
-            src/shared/*.test.ts
+          npm run build
+          node -e '
+            const fs = require("node:fs");
+            const zlib = require("node:zlib");
+            const path = require("node:path");
+            const assetsDir = path.resolve("dist/assets");
+            const entry = fs.readdirSync(assetsDir).find((f) => /^index-.*\.js$/.test(f));
+            if (!entry) { console.error("Entry bundle not found"); process.exit(1); }
+            const raw = fs.readFileSync(path.join(assetsDir, entry));
+            const gzKb = +(zlib.gzipSync(raw).length / 1024).toFixed(1);
+            console.log(`Initial entry bundle ${entry}: ${(raw.length/1024).toFixed(1)} KB raw / ${gzKb} KB gzip`);
+            if (gzKb > 220) {
+              console.error(`Entry bundle gzip (${gzKb} KB) exceeded 220 KB CI budget!`);
+              process.exit(1);
+            }
+          '
+
+      - name: Run full auto-discovered test suite
+        run: npm test
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: baharimart-sbom
+          path: sbom-cyclonedx.json
+          retention-days: 14

@@ -1,7 +1,12 @@
 import type { Request, Response, Router } from 'express';
 import type { CommerceStore } from '../db/store';
 import type { ICacheProvider } from '../providers/interfaces';
-import type { AuthenticatedRequest, SessionClaims } from '../auth/security';
+import {
+  extractBearerToken,
+  verifyLiveSessionClaims,
+  type AuthenticatedRequest,
+  type SessionClaims,
+} from '../auth/security';
 import { cascadeDeleteProduct, isSafeMediaUrl, normalizeSlug } from '../../src/shared/cms';
 import {
   cascadeDeleteAttribute,
@@ -694,21 +699,48 @@ export function registerProductCatalogCrudRoutes(
       return;
     }
 
+    const bearer = extractBearerToken(req);
+    let authCustomerPhone: string | null = null;
+    if (bearer) {
+      const verified = verifyLiveSessionClaims(store, bearer);
+      if (verified.valid && verified.claims.role === 'CUSTOMER' && verified.claims.customerPhone) {
+        authCustomerPhone = verified.claims.customerPhone;
+      }
+    }
+
     try {
       const created = store.mutate((draft) => {
         const product = draft.products.find((p) => p.id === productId || p.slug === productId);
         if (!product) throw new Error('Product not found');
         const nowIso = new Date().toISOString();
-        const requireModeration = draft.systemSettings?.security?.requireReviewModeration !== false;
+        const cleanEmail = (body.authorEmail || '').trim().toLowerCase().slice(0, 120);
+
+        // D09: Derive verifiedPurchase strictly from DELIVERED orders server-side
+        const verifiedPurchase = draft.orders.some((ord) => {
+          const matchesBuyer =
+            (authCustomerPhone && ord.phone === authCustomerPhone) ||
+            (cleanEmail.length > 3 && (ord.email || '').trim().toLowerCase() === cleanEmail);
+          if (!matchesBuyer) return false;
+          return draft.subOrders.some(
+            (sub) =>
+              sub.orderId === ord.id &&
+              sub.status === 'DELIVERED' &&
+              sub.items.some((it) => it.productId === product.id)
+          );
+        });
+
+        const requireModeration =
+          process.env.NODE_ENV === 'production' ||
+          draft.systemSettings?.security?.requireReviewModeration !== false;
         const review: ProductReviewRecord = {
           id: `rev-${Date.now().toString(36)}`,
           productId: product.id,
           authorName: authorName.slice(0, 80),
-          authorEmail: (body.authorEmail || '').trim().slice(0, 120),
+          authorEmail: cleanEmail,
           rating,
           comment: comment.slice(0, 1000),
           status: requireModeration ? 'PENDING' : 'APPROVED',
-          verifiedPurchase: false,
+          verifiedPurchase,
           adminReply: '',
           createdAt: nowIso,
           updatedAt: nowIso,

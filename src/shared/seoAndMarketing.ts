@@ -1,4 +1,4 @@
-import type { ProductRecord } from './commerce';
+import { isProductPublishable, type ProductRecord, type SellerRecord } from './commerce';
 import type { PageRecord, PostRecord } from './cms';
 
 export interface SeoConfig {
@@ -107,7 +107,7 @@ export interface NewsletterCampaignRecord {
   subject: string;
   previewText: string;
   bodyText: string;
-  status: 'DRAFT' | 'SENT';
+  status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT';
   recipientCount: number;
   sentAt: string | null;
   createdAt: string;
@@ -185,7 +185,11 @@ export function generateSitemapXml(
   products: ProductRecord[],
   posts: PostRecord[],
   pages: PageRecord[],
-  topicSlugs: string[]
+  topicSlugs: string[],
+  options?: {
+    sellers?: SellerRecord[];
+    categories?: Array<{ slug: string; updatedAt?: string }>;
+  }
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const urls: Array<{ loc: string; lastmod?: string; priority: string }> = [
@@ -197,32 +201,62 @@ export function generateSitemapXml(
     { loc: `${cleanBase}/blog`, priority: '0.8' },
   ];
 
+  const seenLoc = new Set(urls.map((u) => u.loc));
+  const addUrl = (loc: string, priority: string, lastmod?: string) => {
+    if (seenLoc.has(loc)) return;
+    seenLoc.add(loc);
+    urls.push({ loc, priority, lastmod });
+  };
+
   for (const slug of topicSlugs) {
-    urls.push({ loc: `${cleanBase}/topic/${encodeURIComponent(slug)}`, priority: '0.7' });
+    addUrl(`${cleanBase}/topic/${encodeURIComponent(slug)}`, '0.7');
   }
+
+  if (Array.isArray(options?.categories)) {
+    for (const cat of options.categories) {
+      if (!cat.slug) continue;
+      addUrl(
+        `${cleanBase}/category/${encodeURIComponent(cat.slug)}`,
+        '0.8',
+        cat.updatedAt?.slice(0, 10)
+      );
+    }
+  }
+
+  if (Array.isArray(options?.sellers)) {
+    for (const seller of options.sellers) {
+      if (seller.status !== 'ACTIVE' || !seller.slug) continue;
+      addUrl(
+        `${cleanBase}/vendor/${encodeURIComponent(seller.slug)}`,
+        '0.7',
+        seller.joinedAt?.slice(0, 10)
+      );
+    }
+  }
+
   for (const p of products) {
-    if (!p.active) continue;
-    urls.push({
-      loc: `${cleanBase}/product/${encodeURIComponent(p.slug)}`,
-      lastmod: p.createdAt?.slice(0, 10),
-      priority: '0.8',
-    });
+    if (!isProductPublishable(p, options?.sellers)) continue;
+    addUrl(
+      `${cleanBase}/product/${encodeURIComponent(p.slug)}`,
+      '0.8',
+      p.createdAt?.slice(0, 10)
+    );
   }
   for (const post of posts) {
     if (post.status !== 'PUBLISHED') continue;
-    urls.push({
-      loc: `${cleanBase}/post/${encodeURIComponent(post.slug)}`,
-      lastmod: (post.updatedAt || post.createdAt)?.slice(0, 10),
-      priority: '0.7',
-    });
+    addUrl(
+      `${cleanBase}/post/${encodeURIComponent(post.slug)}`,
+      '0.7',
+      (post.updatedAt || post.createdAt)?.slice(0, 10)
+    );
   }
   for (const pg of pages) {
     if (pg.status !== 'PUBLISHED') continue;
-    urls.push({
-      loc: `${cleanBase}/page/${encodeURIComponent(pg.slug)}`,
-      lastmod: (pg.updatedAt || pg.createdAt)?.slice(0, 10),
-      priority: '0.6',
-    });
+    addUrl(
+      `${cleanBase}/page/${encodeURIComponent(pg.slug)}`,
+      '0.6',
+      (pg.updatedAt || pg.createdAt)?.slice(0, 10)
+    );
   }
 
   const nodes = urls
@@ -253,10 +287,11 @@ export function generateLlmsTxt(
   products: ProductRecord[],
   posts: PostRecord[],
   pages: PageRecord[],
-  seo: SeoConfig
+  seo: SeoConfig,
+  sellers?: SellerRecord[]
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
-  const activeProducts = products.filter((p) => p.active).slice(0, 25);
+  const activeProducts = products.filter((p) => isProductPublishable(p, sellers)).slice(0, 25);
   const pubPosts = posts.filter((p) => p.status === 'PUBLISHED').slice(0, 10);
   const pubPages = pages.filter((p) => p.status === 'PUBLISHED').slice(0, 10);
 
@@ -286,10 +321,14 @@ export function generateLlmsTxt(
   ].join('\n');
 }
 
-export function generateGoogleMerchantFeedXml(baseUrl: string, products: ProductRecord[]): string {
+export function generateGoogleMerchantFeedXml(
+  baseUrl: string,
+  products: ProductRecord[],
+  sellers?: SellerRecord[]
+): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const items = products
-    .filter((p) => p.active && p.variants.length > 0)
+    .filter((p) => isProductPublishable(p, sellers) && p.variants.length > 0)
     .map((p) => {
       const v0 = p.variants[0];
       const available =

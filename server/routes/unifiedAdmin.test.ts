@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
 import { decryptSecret } from '../security/crypto';
+import { setDnsLookupForTesting } from '../security/ssrf';
 import { CommerceStore } from '../db/store';
 import {
   BdCourierLogisticsProvider,
@@ -583,13 +584,25 @@ test('RBAC Roles & Staff Login enforce granular permissions, Webhooks reject SSR
     });
     assert.equal(forbiddenRes.status, 403);
 
-    // 3. Outbound webhook SSRF guard rejects private hosts and accepts HTTPS public endpoints
+    // 3. Outbound webhook SSRF guard rejects private hosts and accepts HTTPS public endpoints (hermetic DNS)
+    setDnsLookupForTesting(async (host) => {
+      if (host === 'example.com') return [{ address: '93.184.216.34', family: 4 }];
+      if (host === 'internal.corp') return [{ address: '10.0.0.5', family: 4 }];
+      throw new Error('NXDOMAIN');
+    });
     const badWh = await fetch(`${baseUrl}/api/v1/admin/webhooks`, {
       method: 'POST',
       headers,
       body: JSON.stringify({ name: 'Local Probe', url: 'http://127.0.0.1:8080/hook' }),
     });
     assert.equal(badWh.status, 400);
+
+    const badDnsWh = await fetch(`${baseUrl}/api/v1/admin/webhooks`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'DNS Rebind Probe', url: 'https://internal.corp/hook' }),
+    });
+    assert.equal(badDnsWh.status, 400);
 
     const okWh = await fetch(`${baseUrl}/api/v1/admin/webhooks`, {
       method: 'POST',
@@ -657,6 +670,7 @@ test('RBAC Roles & Staff Login enforce granular permissions, Webhooks reject SSR
     assert.ok(restoredSteadfast?.credentials.apiKey.startsWith('enc:v1:'));
     assert.equal(decryptSecret(restoredSteadfast!.credentials.apiKey), 'stdf_secret_backup_check');
   } finally {
+    setDnsLookupForTesting(null);
     await cleanup();
   }
 });

@@ -21,6 +21,7 @@ import {
   sanitizeProductLandingConfig,
 } from '../../src/shared/productLanding';
 import { applySubOrderInventoryTransition } from '../../src/shared/inventoryLifecycle';
+import { assertOrderStatusTransition } from '../../src/shared/orderStateMachine';
 import {
   cascadeDeleteCustomer,
   cascadeDeleteEvent,
@@ -202,10 +203,24 @@ export function registerAdminCrudRoutes(
         if (typeof body.adminNotes === 'string') {
           order.adminNotes = body.adminNotes.trim().slice(0, 600);
         }
+        const originalPaymentMethod = order.paymentMethod;
         if (body.paymentMethod && ALLOWED_PAYMENT_METHODS.has(body.paymentMethod)) {
           order.paymentMethod = body.paymentMethod;
         }
 
+        const hasFinancePerm =
+          Array.isArray(req.auth?.permissions) &&
+          (req.auth!.permissions.includes('*') || req.auth!.permissions.includes('finance.manage'));
+        const wantsPaymentEdit =
+          typeof body.paidAmountBdt === 'number' ||
+          (body.paymentStatus !== undefined && body.paymentStatus !== order.paymentStatus);
+        if (wantsPaymentEdit && !hasFinancePerm) {
+          const err = new Error('Changing payment status or collected amount requires finance.manage permission');
+          (err as Error & { statusCode?: number }).statusCode = 403;
+          throw err;
+        }
+
+        const isOnlineGateway = originalPaymentMethod !== 'COD';
         let paymentCollectedNote = '';
         if (typeof body.paidAmountBdt === 'number' && Number.isFinite(body.paidAmountBdt)) {
           const prevPaid =
@@ -215,6 +230,11 @@ export function registerAdminCrudRoutes(
                 ? order.totalPayableBdt
                 : 0;
           const clampedPaid = Math.max(0, Math.min(order.totalPayableBdt, Math.round(body.paidAmountBdt)));
+          if (isOnlineGateway && clampedPaid > prevPaid && order.paymentStatus !== 'PAID') {
+            throw new Error(
+              `Cannot manually mark online gateway (${originalPaymentMethod}) order as paid. Payment must be verified via gateway callback.`
+            );
+          }
           order.paidAmountBdt = clampedPaid;
           if (clampedPaid >= order.totalPayableBdt) {
             order.paymentStatus = 'PAID';
@@ -248,6 +268,15 @@ export function registerAdminCrudRoutes(
             }
           }
         } else if (body.paymentStatus && ALLOWED_PAYMENT_STATUSES.has(body.paymentStatus)) {
+          if (
+            isOnlineGateway &&
+            (body.paymentStatus === 'PAID' || body.paymentStatus === 'PARTIAL_PAID') &&
+            order.paymentStatus !== 'PAID'
+          ) {
+            throw new Error(
+              `Cannot manually forge ${body.paymentStatus} on online gateway (${order.paymentMethod}) order. Payment must be verified via gateway callback.`
+            );
+          }
           order.paymentStatus = body.paymentStatus;
           if (body.paymentStatus === 'PAID') {
             order.paidAmountBdt = order.totalPayableBdt;
@@ -276,14 +305,20 @@ export function registerAdminCrudRoutes(
 
         if (effectiveStatus) {
           for (const sub of relatedSubs) {
+            assertOrderStatusTransition(sub.status, effectiveStatus);
+          }
+          for (const sub of relatedSubs) {
             const prevStatus = sub.status;
             if (applySubOrderInventoryTransition(draft.products, sub.items, prevStatus, effectiveStatus)) {
               inventoryChanged = true;
             }
             sub.status = effectiveStatus;
+            if (effectiveStatus === 'DELIVERED' && !sub.deliveredAt) {
+              sub.deliveredAt = nowIso;
+            }
             sub.updatedAt = nowIso;
           }
-          if (effectiveStatus === 'DELIVERED' && order.paymentStatus !== 'REFUNDED') {
+          if (effectiveStatus === 'DELIVERED' && order.paymentMethod === 'COD' && order.paymentStatus !== 'REFUNDED') {
             order.paymentStatus = 'PAID';
             order.paidAmountBdt = order.totalPayableBdt;
           } else if (effectiveStatus === 'REFUNDED') {
@@ -324,7 +359,11 @@ export function registerAdminCrudRoutes(
       audit(req, 'UPDATE', 'order', `Updated order ${result.order.orderNumber}`, result.order.id);
       res.json({ order: result.order, subOrders: result.subOrders });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update order' });
+      const statusCode =
+        err instanceof Error && typeof (err as Error & { statusCode?: number }).statusCode === 'number'
+          ? (err as Error & { statusCode?: number }).statusCode!
+          : 400;
+      res.status(statusCode).json({ error: err instanceof Error ? err.message : 'Unable to update order' });
     }
   });
 
@@ -358,13 +397,37 @@ export function registerAdminCrudRoutes(
   router.delete('/admin/orders/:orderId', requirePermission('commerce.write'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { orderId } = req.params;
+    const snap = store.snapshot();
+    const targetOrder = snap.orders.find((o) => o.id === orderId || o.orderNumber === orderId);
+    if (!targetOrder) {
+      res.status(404).json({ error: 'Order not found' });
+      return;
+    }
+    const targetSubs = snap.subOrders.filter((s) => s.orderId === targetOrder.id);
+    const hasFinancialActivity =
+      targetOrder.paymentStatus === 'PAID' ||
+      targetOrder.paymentStatus === 'PARTIAL_PAID' ||
+      targetOrder.paymentStatus === 'REFUNDED' ||
+      (targetOrder.paidAmountBdt ?? 0) > 0 ||
+      targetSubs.some((s) =>
+        ['SHIPPED', 'DELIVERED', 'RETURN_REQUESTED', 'REFUNDED'].includes(s.status)
+      );
+    // B11: Preserve accounting & audit integrity — paid/fulfilled orders cannot be hard-deleted
+    if (hasFinancialActivity) {
+      res.status(409).json({
+        error:
+          'Paid, shipped, delivered, or refunded orders cannot be hard-deleted to preserve accounting audit trails. Use cancellation or refund workflows instead.',
+      });
+      return;
+    }
+
     const deleted = store.mutate((draft) => cascadeDeleteOrder(draft, orderId));
     if (!deleted) {
       res.status(404).json({ error: 'Order not found' });
       return;
     }
     cache.invalidatePrefix('catalog:');
-    audit(req, 'DELETE', 'order', `Deleted order ${orderId}`, orderId);
+    audit(req, 'DELETE', 'order', `Deleted unpaid order ${orderId}`, orderId);
     res.json({ deleted: true, id: orderId });
   });
 
@@ -674,7 +737,16 @@ export function registerAdminCrudRoutes(
   router.delete('/admin/customers/:id', requirePermission('commerce.write'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const existing = store.snapshot().customers.find((c) => c.id === req.params.id);
-    const deleted = store.mutate((draft) => cascadeDeleteCustomer(draft, req.params.id));
+    const deleted = store.mutate((draft) => {
+      const ok = cascadeDeleteCustomer(draft, req.params.id);
+      if (ok && existing) {
+        // C15: Purge orphaned password credentials so deleted customer accounts cannot log in
+        draft.customerCredentials = draft.customerCredentials.filter(
+          (cred) => cred.customerPhone !== existing.phone
+        );
+      }
+      return ok;
+    });
     if (!deleted) {
       res.status(404).json({ error: 'Customer not found' });
       return;

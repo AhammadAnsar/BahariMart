@@ -46,7 +46,14 @@ export function registerFinanceAndLogisticsRoutes(router: Router, deps: RouteDep
           }
           gw.enabled = body.enabled;
         }
-        if (typeof body.sandboxMode === 'boolean') gw.sandboxMode = body.sandboxMode;
+        if (typeof body.sandboxMode === 'boolean') {
+          if (body.sandboxMode && process.env.NODE_ENV === 'production' && gw.id !== 'COD') {
+            throw new Error(
+              `Cannot enable sandbox mode for ${gw.nameEn} in production. Configure live merchant credentials.`
+            );
+          }
+          gw.sandboxMode = body.sandboxMode;
+        }
         if (typeof body.minOrderBdt === 'number' && Number.isFinite(body.minOrderBdt)) {
           gw.minOrderBdt = Math.max(0, Math.round(body.minOrderBdt));
         }

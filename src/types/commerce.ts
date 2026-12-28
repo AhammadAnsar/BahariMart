@@ -90,6 +90,8 @@ export interface CartLine {
   product: ProductRecord;
   variantId: string;
   quantity: number;
+  unavailable?: boolean;
+  unavailableReason?: string;
 }
 
 export interface SubOrderRecord {
@@ -127,6 +129,8 @@ export interface SubOrderRecord {
     fileSizeMb?: number;
     downloadFileName?: string;
   }>;
+  deliveredAt?: string | null;
+  codCollectedBdt?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -165,6 +169,7 @@ export interface OrderRecord {
   estimatedDays: string;
   digitalFulfillmentStatus?: 'NONE' | 'INSTANT_DELIVERED';
   digitalDeliverables?: DigitalDeliverableRecord[];
+  trackingToken?: string;
   timeline: Array<{ status: string; note: string; at: string }>;
   createdAt: string;
 }

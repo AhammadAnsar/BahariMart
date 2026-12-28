@@ -1,3 +1,5 @@
+import { allocateProRataInteger } from './money';
+
 export type Language = 'bn' | 'en';
 
 export type OrderStatus =
@@ -312,6 +314,22 @@ export function getProductType(
   return 'physical';
 }
 
+/**
+ * Single authoritative publishability gate (D02):
+ * A product is publicly visible / purchasable only when it is active AND its owning seller is ACTIVE.
+ */
+export function isProductPublishable(
+  product: ProductRecord | null | undefined,
+  sellers?: SellerRecord[]
+): boolean {
+  if (!product || !product.active) return false;
+  if (Array.isArray(sellers) && sellers.length > 0) {
+    const seller = sellers.find((s) => s.id === product.sellerId);
+    if (!seller || seller.status !== 'ACTIVE') return false;
+  }
+  return true;
+}
+
 export function getVariantFulfillmentMode(
   product: Pick<ProductRecord, 'productType' | 'categorySlug' | 'titleEn' | 'titleBn'>,
   variant: ProductVariant
@@ -565,8 +583,8 @@ export function splitCartIntoVendorOrders(
       throw new Error(`Product ${item.productId} is unavailable`);
     }
     const seller = sellerMap.get(product.sellerId);
-    if (seller && seller.status !== 'ACTIVE') {
-      throw new Error(`Vendor "${seller.storeName}" is currently unavailable for orders`);
+    if (sellers.length > 0 && (!seller || seller.status !== 'ACTIVE')) {
+      throw new Error(`Vendor "${seller?.storeName || product.sellerName}" is currently unavailable for orders`);
     }
     const variant = product.variants.find((v) => v.id === item.variantId);
     if (!variant) {
@@ -636,7 +654,22 @@ export function splitCartIntoVendorOrders(
 
   let promoDiscountBdt = 0;
   let promoCodeApplied: string | null = null;
+  let matchedOfferForAllocation: DynamicOfferRule | null = null;
   const cleanPromo = (promoCode ?? '').trim().toUpperCase();
+  const isProdEnv =
+    typeof process !== 'undefined' && process.env && process.env.NODE_ENV === 'production';
+
+  const isLineEligibleForOffer = (line: VendorSplitLine, offer: DynamicOfferRule | null): boolean => {
+    if (!offer) return true;
+    if (offer.appliesToProductType !== 'all' && line.productType !== offer.appliesToProductType) {
+      return false;
+    }
+    if (offer.productIds.length > 0 && !offer.productIds.includes(line.productId)) {
+      return false;
+    }
+    return true;
+  };
+
   if (cleanPromo) {
     if (Array.isArray(activeOffers)) {
       const nowMs = Date.now();
@@ -658,21 +691,7 @@ export function splitCartIntoVendorOrders(
         if (startOk && endOk && limitOk && subtotalBdt >= matchedOffer.minOrderBdt) {
           const allItems = Array.from(grouped.values()).flat();
           const eligibleSubtotal = allItems
-            .filter((line) => {
-              if (
-                matchedOffer.appliesToProductType !== 'all' &&
-                line.productType !== matchedOffer.appliesToProductType
-              ) {
-                return false;
-              }
-              if (
-                matchedOffer.productIds.length > 0 &&
-                !matchedOffer.productIds.includes(line.productId)
-              ) {
-                return false;
-              }
-              return true;
-            })
+            .filter((line) => isLineEligibleForOffer(line, matchedOffer))
             .reduce((sum, l) => sum + l.lineTotalBdt, 0);
 
           if (eligibleSubtotal > 0) {
@@ -691,37 +710,36 @@ export function splitCartIntoVendorOrders(
             if (calc > 0) {
               promoDiscountBdt = calc;
               promoCodeApplied = matchedOffer.code.trim().toUpperCase();
+              matchedOfferForAllocation = matchedOffer;
             }
           }
         }
       }
-    } else if (cleanPromo === 'BAHARI100' && subtotalBdt >= 1000) {
+    } else if (!isProdEnv && cleanPromo === 'BAHARI100' && subtotalBdt >= 1000) {
       promoDiscountBdt = 100;
       promoCodeApplied = 'BAHARI100';
-    } else if (cleanPromo === 'DHAKA50' && subtotalBdt >= 500) {
+    } else if (!isProdEnv && cleanPromo === 'DHAKA50' && subtotalBdt >= 500) {
       promoDiscountBdt = 50;
       promoCodeApplied = 'DHAKA50';
     }
   }
 
+  // Allocate promo discount strictly pro-rata across eligible vendor sub-orders (B12/D12)
   const vendorSplits: VendorSubOrderQuote[] = [];
-  let allocatedPromo = 0;
   const sellerEntries = Array.from(grouped.entries());
+  const vendorEligibleWeights = sellerEntries.map(([, items]) =>
+    items
+      .filter((line) => isLineEligibleForOffer(line, matchedOfferForAllocation))
+      .reduce((acc, i) => acc + i.lineTotalBdt, 0)
+  );
+  const vendorPromoShares =
+    promoDiscountBdt > 0 ? allocateProRataInteger(promoDiscountBdt, vendorEligibleWeights) : sellerEntries.map(() => 0);
 
   sellerEntries.forEach(([sellerId, items], idx) => {
     const seller = sellerMap.get(sellerId);
     const commissionRatePct = seller?.commissionRatePct ?? 10;
     const vendorSubtotal = items.reduce((acc, i) => acc + i.lineTotalBdt, 0);
-
-    let promoShareBdt = 0;
-    if (promoDiscountBdt > 0 && subtotalBdt > 0) {
-      if (idx === sellerEntries.length - 1) {
-        promoShareBdt = promoDiscountBdt - allocatedPromo;
-      } else {
-        promoShareBdt = Math.round((vendorSubtotal / subtotalBdt) * promoDiscountBdt);
-        allocatedPromo += promoShareBdt;
-      }
-    }
+    const promoShareBdt = vendorPromoShares[idx] ?? 0;
 
     const { commissionAmountBdt, netSellerPayoutBdt } = calculateCommissionBreakdown(
       vendorSubtotal,

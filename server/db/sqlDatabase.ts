@@ -6,11 +6,14 @@ import type { BackgroundJobRecord } from '../providers/interfaces';
 import type { ActivityLogRecord } from '../../src/shared/financeAndAccess';
 import { encryptSecret, isEncryptedSecret } from '../security/crypto';
 
+import { assertBalancedJournal, bdtToPoisha, type JournalPostingInput } from '../../src/shared/money';
+
 export interface PaymentIntentRow {
   id: string;
   orderId: string;
   orderNumber: string;
   gateway: 'BKASH' | 'NAGAD' | 'SSLCOMMERZ';
+  environment?: 'sandbox' | 'live';
   gatewayPaymentId: string | null;
   amountBdt: number;
   currency: string;
@@ -19,6 +22,43 @@ export interface PaymentIntentRow {
   rawVerificationJson: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface IdempotencyRecordRow {
+  scopeKey: string;
+  idemKey: string;
+  requestHash: string;
+  orderId: string;
+  createdAt: string;
+}
+
+export interface DigitalAssetRow {
+  id: string;
+  productId: string;
+  variantId: string;
+  storageRelPath: string;
+  originalFilename: string;
+  mimeType: string;
+  byteSize: number;
+  sha256: string;
+  version: string;
+  uploadedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface LedgerEntryRow {
+  id: string;
+  journalId: string;
+  accountCode: string;
+  direction: 'DEBIT' | 'CREDIT';
+  amountPoisha: number;
+  currency: string;
+  sellerId: string | null;
+  orderId: string | null;
+  referenceId: string | null;
+  memo: string;
+  createdAt: string;
 }
 
 export interface OtpChallengeRow {
@@ -333,6 +373,116 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
       CREATE INDEX IF NOT EXISTS idx_revoked_tokens_exp ON revoked_tokens(expires_at);
     `,
   },
+  {
+    version: 3,
+    name: '003_relational_normalization_and_concurrency',
+    sql: `
+      CREATE TABLE IF NOT EXISTS store_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+        updated_at TEXT NOT NULL
+      );
+      INSERT OR IGNORE INTO store_meta (id, revision, updated_at) VALUES (1, 1, datetime('now'));
+
+      CREATE TABLE IF NOT EXISTS order_sequences (
+        seq_key TEXT PRIMARY KEY,
+        last_value INTEGER NOT NULL DEFAULT 0 CHECK (last_value >= 0),
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS order_items (
+        id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        sub_order_id TEXT NOT NULL REFERENCES sub_orders(id) ON DELETE CASCADE,
+        seller_id TEXT NOT NULL,
+        product_id TEXT NOT NULL,
+        variant_id TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        unit_price_poisha INTEGER NOT NULL CHECK (unit_price_poisha >= 0),
+        line_total_poisha INTEGER NOT NULL CHECK (line_total_poisha >= 0),
+        fulfillment_mode TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS inventory_reservations (
+        id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        product_id TEXT NOT NULL,
+        variant_id TEXT NOT NULL,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'CONSUMED', 'RELEASED', 'EXPIRED')),
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS idempotency_records (
+        scope_key TEXT NOT NULL,
+        idem_key TEXT NOT NULL,
+        request_hash TEXT NOT NULL,
+        order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (scope_key, idem_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS ledger_entries (
+        id TEXT PRIMARY KEY,
+        journal_id TEXT NOT NULL,
+        account_code TEXT NOT NULL,
+        direction TEXT NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+        amount_poisha INTEGER NOT NULL CHECK (amount_poisha > 0),
+        currency TEXT NOT NULL DEFAULT 'BDT',
+        seller_id TEXT,
+        order_id TEXT,
+        reference_id TEXT,
+        memo TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS digital_assets (
+        id TEXT PRIMARY KEY,
+        product_id TEXT NOT NULL,
+        variant_id TEXT NOT NULL,
+        storage_rel_path TEXT NOT NULL,
+        original_filename TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_size INTEGER NOT NULL CHECK (byte_size > 0),
+        sha256 TEXT NOT NULL,
+        version TEXT NOT NULL DEFAULT 'v1',
+        uploaded_by TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (product_id, variant_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS telemetry_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        query TEXT,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS redirect_hit_deltas (
+        redirect_id TEXT PRIMARY KEY,
+        hits_delta INTEGER NOT NULL DEFAULT 0 CHECK (hits_delta >= 0),
+        updated_at TEXT NOT NULL
+      );
+
+      ALTER TABLE payment_intents ADD COLUMN environment TEXT NOT NULL DEFAULT 'live';
+
+      CREATE INDEX IF NOT EXISTS idx_order_items_order ON order_items(order_id);
+      CREATE INDEX IF NOT EXISTS idx_order_items_sub ON order_items(sub_order_id);
+      CREATE INDEX IF NOT EXISTS idx_reservations_status_exp ON inventory_reservations(status, expires_at);
+      CREATE INDEX IF NOT EXISTS idx_reservations_order ON inventory_reservations(order_id);
+      CREATE INDEX IF NOT EXISTS idx_ledger_journal ON ledger_entries(journal_id);
+      CREATE INDEX IF NOT EXISTS idx_ledger_seller ON ledger_entries(seller_id);
+      CREATE INDEX IF NOT EXISTS idx_ledger_order ON ledger_entries(order_id);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_intents_gw_env_trx
+        ON payment_intents(gateway, environment, verified_trx_id)
+        WHERE verified_trx_id IS NOT NULL;
+    `,
+  },
 ];
 
 const COLLECTION_KEYS: Array<keyof DatabaseState> = [
@@ -387,6 +537,7 @@ const COLLECTION_KEYS: Array<keyof DatabaseState> = [
 export class SqlCommerceDatabase {
   public readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private txDepth = 0;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
@@ -400,12 +551,31 @@ export class SqlCommerceDatabase {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA synchronous = FULL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
+    this.db.exec('PRAGMA busy_timeout = 8000;');
     this.runMigrations();
   }
 
   public close(): void {
     this.db.close();
+  }
+
+  public ping(): boolean {
+    const row = this.db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+    return row?.ok === 1;
+  }
+
+  public getRevision(): number {
+    const row = this.db.prepare('SELECT revision FROM store_meta WHERE id = 1').get() as
+      | { revision?: number }
+      | undefined;
+    return Number(row?.revision ?? 1);
+  }
+
+  private bumpRevisionInsideTx(nowIso: string): number {
+    this.db
+      .prepare('UPDATE store_meta SET revision = revision + 1, updated_at = ? WHERE id = 1')
+      .run(nowIso);
+    return this.getRevision();
   }
 
   private runMigrations(): void {
@@ -434,6 +604,28 @@ export class SqlCommerceDatabase {
   }
 
   public inTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      const spName = `sp_${this.txDepth}`;
+      this.txDepth += 1;
+      this.db.exec(`SAVEPOINT ${spName}`);
+      try {
+        const result = fn();
+        this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec(`ROLLBACK TO SAVEPOINT ${spName}`);
+          this.db.exec(`RELEASE SAVEPOINT ${spName}`);
+        } catch {
+          // Ignore nested savepoint rollback failure
+        }
+        throw err;
+      } finally {
+        this.txDepth -= 1;
+      }
+    }
+
+    this.txDepth = 1;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
@@ -446,6 +638,8 @@ export class SqlCommerceDatabase {
         // Ignore rollback failure if connection already rolled back
       }
       throw err;
+    } finally {
+      this.txDepth = 0;
     }
   }
 
@@ -692,12 +886,19 @@ export class SqlCommerceDatabase {
         );
       }
 
-      // Sub-orders
+      // Sub-orders & normalized order_items (A05)
+      this.db.exec('DELETE FROM order_items;');
       const insertSub = this.db.prepare(
         `INSERT INTO sub_orders (
           id, sub_order_number, order_id, seller_id, status, net_seller_payout_bdt,
           data_json, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const insertOrderItem = this.db.prepare(
+        `INSERT INTO order_items (
+          id, order_id, sub_order_id, seller_id, product_id, variant_id, sku,
+          quantity, unit_price_poisha, line_total_poisha, fulfillment_mode, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       );
       const validOrderIds = new Set((state.orders || []).map((o) => o.id));
       for (const sub of state.subOrders || []) {
@@ -713,6 +914,24 @@ export class SqlCommerceDatabase {
           sub.createdAt || nowIso,
           sub.updatedAt || nowIso
         );
+        const subItems = Array.isArray(sub.items) ? sub.items : [];
+        for (let idx = 0; idx < subItems.length; idx += 1) {
+          const item = subItems[idx];
+          insertOrderItem.run(
+            `${sub.id}:item:${idx}`,
+            sub.orderId,
+            sub.id,
+            sub.sellerId,
+            item.productId,
+            item.variantId,
+            item.sku || item.variantId,
+            Math.max(1, Math.floor(Number(item.quantity ?? 1))),
+            Math.max(0, bdtToPoisha(Number(item.unitPriceBdt ?? 0))),
+            Math.max(0, bdtToPoisha(Number(item.lineTotalBdt ?? 0))),
+            item.fulfillmentMode || 'physical',
+            sub.createdAt || nowIso
+          );
+        }
       }
 
       // Transactions
@@ -807,6 +1026,7 @@ export class SqlCommerceDatabase {
           upsertColl.run(String(key), JSON.stringify(val), nowIso);
         }
       }
+      this.bumpRevisionInsideTx(nowIso);
     });
   }
 
@@ -1285,12 +1505,13 @@ export class SqlCommerceDatabase {
   // ==================== PAYMENT INTENTS (CRIT-01 SERVER-VERIFIED PAYMENTS) ====================
 
   public upsertPaymentIntent(intent: PaymentIntentRow): void {
+    const env = intent.environment === 'sandbox' ? 'sandbox' : 'live';
     this.db
       .prepare(
         `INSERT INTO payment_intents (
-          id, order_id, order_number, gateway, gateway_payment_id, amount_bdt, currency,
+          id, order_id, order_number, gateway, environment, gateway_payment_id, amount_bdt, currency,
           status, verified_trx_id, raw_verification_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           gateway_payment_id = excluded.gateway_payment_id,
           status = excluded.status,
@@ -1303,6 +1524,7 @@ export class SqlCommerceDatabase {
         intent.orderId,
         intent.orderNumber,
         intent.gateway,
+        env,
         intent.gatewayPaymentId,
         intent.amountBdt,
         intent.currency,
@@ -1336,6 +1558,7 @@ export class SqlCommerceDatabase {
           order_id: string;
           order_number: string;
           gateway: PaymentIntentRow['gateway'];
+          environment?: 'sandbox' | 'live';
           gateway_payment_id: string | null;
           amount_bdt: number;
           currency: string;
@@ -1353,6 +1576,7 @@ export class SqlCommerceDatabase {
       orderId: row.order_id,
       orderNumber: row.order_number,
       gateway: row.gateway,
+      environment: row.environment === 'sandbox' ? 'sandbox' : 'live',
       gatewayPaymentId: row.gateway_payment_id,
       amountBdt: Number(row.amount_bdt),
       currency: row.currency,
@@ -1364,10 +1588,22 @@ export class SqlCommerceDatabase {
     };
   }
 
-  public isVerifiedTrxUsed(trxId: string): boolean {
-    const row = this.db
-      .prepare('SELECT id FROM payment_intents WHERE verified_trx_id = ? LIMIT 1')
-      .get(trxId) as { id: string } | undefined;
+  public isVerifiedTrxUsed(
+    trxId: string,
+    gateway?: PaymentIntentRow['gateway'],
+    environment?: 'sandbox' | 'live'
+  ): boolean {
+    const row = (
+      gateway && environment
+        ? this.db
+            .prepare(
+              'SELECT id FROM payment_intents WHERE gateway = ? AND environment = ? AND verified_trx_id = ? LIMIT 1'
+            )
+            .get(gateway, environment, trxId)
+        : this.db
+            .prepare('SELECT id FROM payment_intents WHERE verified_trx_id = ? LIMIT 1')
+            .get(trxId)
+    ) as { id: string } | undefined;
     return Boolean(row);
   }
 
@@ -1558,6 +1794,321 @@ export class SqlCommerceDatabase {
          WHERE id = ?`
       )
       .run(status, lastError, new Date().toISOString(), jobId);
+  }
+
+  // ==================== ORDER SEQUENCES, IDEMPOTENCY, RESERVATIONS, LEDGER, DIGITAL ASSETS ====================
+
+  public nextOrderSequence(seqKey: string): number {
+    return this.inTransaction(() => {
+      const nowIso = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO order_sequences (seq_key, last_value, updated_at) VALUES (?, 1, ?)
+           ON CONFLICT(seq_key) DO UPDATE SET last_value = last_value + 1, updated_at = excluded.updated_at`
+        )
+        .run(seqKey, nowIso);
+      const row = this.db
+        .prepare('SELECT last_value FROM order_sequences WHERE seq_key = ?')
+        .get(seqKey) as { last_value: number };
+      return Number(row.last_value);
+    });
+  }
+
+  public findIdempotencyRecord(scopeKey: string, idemKey: string): IdempotencyRecordRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM idempotency_records WHERE scope_key = ? AND idem_key = ? LIMIT 1')
+      .get(scopeKey, idemKey) as
+      | {
+          scope_key: string;
+          idem_key: string;
+          request_hash: string;
+          order_id: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      scopeKey: row.scope_key,
+      idemKey: row.idem_key,
+      requestHash: row.request_hash,
+      orderId: row.order_id,
+      createdAt: row.created_at,
+    };
+  }
+
+  public saveIdempotencyRecord(rec: IdempotencyRecordRow): void {
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO idempotency_records (scope_key, idem_key, request_hash, order_id, created_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(rec.scopeKey, rec.idemKey, rec.requestHash, rec.orderId, rec.createdAt);
+  }
+
+  public recordInventoryReservation(input: {
+    id: string;
+    orderId: string;
+    productId: string;
+    variantId: string;
+    quantity: number;
+    ttlMinutes?: number;
+  }): void {
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + (input.ttlMinutes ?? 30) * 60 * 1000).toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO inventory_reservations (
+          id, order_id, product_id, variant_id, quantity, status, expires_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)`
+      )
+      .run(
+        input.id,
+        input.orderId,
+        input.productId,
+        input.variantId,
+        input.quantity,
+        expiresAt,
+        nowIso,
+        nowIso
+      );
+  }
+
+  public listActiveReservationsForOrder(orderId: string): Array<{
+    id: string;
+    orderId: string;
+    productId: string;
+    variantId: string;
+    quantity: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        "SELECT id, order_id, product_id, variant_id, quantity FROM inventory_reservations WHERE order_id = ? AND status = 'ACTIVE'"
+      )
+      .all(orderId) as Array<{
+      id: string;
+      order_id: string;
+      product_id: string;
+      variant_id: string;
+      quantity: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      orderId: r.order_id,
+      productId: r.product_id,
+      variantId: r.variant_id,
+      quantity: Number(r.quantity),
+    }));
+  }
+
+  public listExpiredActiveReservations(nowIso = new Date().toISOString()): Array<{
+    id: string;
+    orderId: string;
+    productId: string;
+    variantId: string;
+    quantity: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        "SELECT id, order_id, product_id, variant_id, quantity FROM inventory_reservations WHERE status = 'ACTIVE' AND expires_at <= ?"
+      )
+      .all(nowIso) as Array<{
+      id: string;
+      order_id: string;
+      product_id: string;
+      variant_id: string;
+      quantity: number;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      orderId: r.order_id,
+      productId: r.product_id,
+      variantId: r.variant_id,
+      quantity: Number(r.quantity),
+    }));
+  }
+
+  public updateOrderReservationsStatus(
+    orderId: string,
+    status: 'CONSUMED' | 'RELEASED' | 'EXPIRED'
+  ): number {
+    const res = this.db
+      .prepare(
+        "UPDATE inventory_reservations SET status = ?, updated_at = ? WHERE order_id = ? AND status = 'ACTIVE'"
+      )
+      .run(status, new Date().toISOString(), orderId);
+    return Number(res.changes ?? 0);
+  }
+
+  public appendBalancedLedgerJournal(journalId: string, postings: JournalPostingInput[]): void {
+    assertBalancedJournal(postings);
+    const nowIso = new Date().toISOString();
+    this.inTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO ledger_entries (
+          id, journal_id, account_code, direction, amount_poisha, currency,
+          seller_id, order_id, reference_id, memo, created_at
+        ) VALUES (?, ?, ?, ?, ?, 'BDT', ?, ?, ?, ?, ?)`
+      );
+      postings.forEach((p, idx) => {
+        stmt.run(
+          `${journalId}:${idx}`,
+          journalId,
+          p.accountCode,
+          p.direction,
+          p.amountPoisha,
+          p.sellerId ?? null,
+          p.orderId ?? null,
+          p.referenceId ?? null,
+          p.memo,
+          nowIso
+        );
+      });
+    });
+  }
+
+  public listLedgerEntries(limit = 200): LedgerEntryRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM ledger_entries ORDER BY created_at DESC LIMIT ?')
+      .all(limit) as Array<{
+      id: string;
+      journal_id: string;
+      account_code: string;
+      direction: 'DEBIT' | 'CREDIT';
+      amount_poisha: number;
+      currency: string;
+      seller_id: string | null;
+      order_id: string | null;
+      reference_id: string | null;
+      memo: string;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      journalId: r.journal_id,
+      accountCode: r.account_code,
+      direction: r.direction,
+      amountPoisha: Number(r.amount_poisha),
+      currency: r.currency,
+      sellerId: r.seller_id,
+      orderId: r.order_id,
+      referenceId: r.reference_id,
+      memo: r.memo,
+      createdAt: r.created_at,
+    }));
+  }
+
+  public upsertDigitalAsset(asset: DigitalAssetRow): void {
+    this.db
+      .prepare(
+        `INSERT INTO digital_assets (
+          id, product_id, variant_id, storage_rel_path, original_filename, mime_type,
+          byte_size, sha256, version, uploaded_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(product_id, variant_id) DO UPDATE SET
+          storage_rel_path = excluded.storage_rel_path,
+          original_filename = excluded.original_filename,
+          mime_type = excluded.mime_type,
+          byte_size = excluded.byte_size,
+          sha256 = excluded.sha256,
+          version = excluded.version,
+          uploaded_by = excluded.uploaded_by,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        asset.id,
+        asset.productId,
+        asset.variantId,
+        asset.storageRelPath,
+        asset.originalFilename,
+        asset.mimeType,
+        asset.byteSize,
+        asset.sha256,
+        asset.version,
+        asset.uploadedBy,
+        asset.createdAt,
+        asset.updatedAt
+      );
+  }
+
+  public getDigitalAsset(productId: string, variantId: string): DigitalAssetRow | null {
+    const row = this.db
+      .prepare('SELECT * FROM digital_assets WHERE product_id = ? AND variant_id = ? LIMIT 1')
+      .get(productId, variantId) as
+      | {
+          id: string;
+          product_id: string;
+          variant_id: string;
+          storage_rel_path: string;
+          original_filename: string;
+          mime_type: string;
+          byte_size: number;
+          sha256: string;
+          version: string;
+          uploaded_by: string;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      productId: row.product_id,
+      variantId: row.variant_id,
+      storageRelPath: row.storage_rel_path,
+      originalFilename: row.original_filename,
+      mimeType: row.mime_type,
+      byteSize: Number(row.byte_size),
+      sha256: row.sha256,
+      version: row.version,
+      uploadedBy: row.uploaded_by,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public countOrderItems(): number {
+    const row = this.db.prepare('SELECT COUNT(*) as cnt FROM order_items').get() as
+      | { cnt: number }
+      | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  public appendTelemetryEventsBatch(
+    events: Array<{ eventType: string; query?: string }>
+  ): void {
+    if (events.length === 0) return;
+    const nowIso = new Date().toISOString();
+    this.inTransaction(() => {
+      const stmt = this.db.prepare(
+        'INSERT INTO telemetry_events (event_type, query, created_at) VALUES (?, ?, ?)'
+      );
+      for (const ev of events) {
+        stmt.run(ev.eventType, ev.query ?? null, nowIso);
+      }
+    });
+  }
+
+  public applyRedirectHitDeltas(deltas: Map<string, number>): void {
+    if (deltas.size === 0) return;
+    const nowIso = new Date().toISOString();
+    this.inTransaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO redirect_hit_deltas (redirect_id, hits_delta, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(redirect_id) DO UPDATE SET hits_delta = hits_delta + excluded.hits_delta, updated_at = excluded.updated_at`
+      );
+      for (const [id, count] of deltas.entries()) {
+        if (count > 0) stmt.run(id, count, nowIso);
+      }
+    });
+  }
+
+  public persistTelemetrySummaryOnly(telemetryStats: DatabaseState['telemetryStats']): void {
+    this.db
+      .prepare(
+        `INSERT INTO app_collections (collection_key, value_json, updated_at) VALUES ('telemetryStats', ?, ?)
+         ON CONFLICT(collection_key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+      )
+      .run(JSON.stringify(telemetryStats), new Date().toISOString());
   }
 
   // ==================== ONLINE ATOMIC BACKUP (VACUUM INTO) ====================

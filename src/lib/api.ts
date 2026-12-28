@@ -207,6 +207,7 @@ export const api = {
     sellerId?: string;
     sort?: string;
     inStock?: boolean;
+    page?: number;
     limit?: number;
   }) {
     const qs = new URLSearchParams();
@@ -215,10 +216,33 @@ export const api = {
     if (params.sellerId && params.sellerId !== 'all') qs.set('sellerId', params.sellerId);
     if (params.sort) qs.set('sort', params.sort);
     if (params.inStock) qs.set('inStock', 'true');
+    if (params.page && params.page > 1) qs.set('page', String(params.page));
     qs.set('limit', String(params.limit ?? 60));
     return requestJson<{ items: ProductRecord[]; total: number; page: number; totalPages: number }>(
       `/api/v1/catalog/products?${qs.toString()}`
     );
+  },
+
+  getProductsByIds(ids: string[]) {
+    return requestJson<{ items: ProductRecord[] }>('/api/v1/catalog/products/by-ids', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    });
+  },
+
+  getProductBySlug(slug: string) {
+    return requestJson<{
+      product: ProductRecord;
+      seller?: {
+        id: string;
+        slug: string;
+        storeName: string;
+        storeNameBn: string;
+        city: string;
+        verified: boolean;
+        logoUrl?: string;
+      };
+    }>(`/api/v1/catalog/products/${encodeURIComponent(slug)}`);
   },
 
   getCategories() {

@@ -1,5 +1,7 @@
+import fs from 'node:fs';
 import type { Request, Response, Router } from 'express';
 import type { CommerceStore } from '../db/store';
+import type { LocalDiskStorageProvider } from '../providers/defaults';
 import {
   createAuthGuards,
   hashPasswordScryptAsync,
@@ -18,7 +20,7 @@ import { resolveOrderPaidAmountBdt } from '../../src/shared/orderIdFormat';
 import { sanitizeBdAddressSelection } from '../../src/shared/customerAutofill';
 import { buildCheckoutAutofillProfile } from './customerAutofillHelper';
 import { generateOtpCode, generateSecureId, sha256Hex } from '../security/crypto';
-import { emitStructuredAuditLog } from '../security/logger';
+import { emitStructuredAuditLog, securityLogger } from '../security/logger';
 import { authRateLimiter, otpRateLimiter, verifyTurnstileChallenge } from '../security/rateLimiters';
 import { safeOutboundFetch } from '../security/ssrf';
 
@@ -29,6 +31,7 @@ function normalizePhoneStrict(raw: unknown): { valid: boolean; normalized: strin
 
 export interface CustomerRouteDeps {
   store: CommerceStore;
+  storage?: LocalDiskStorageProvider;
   requireRole?: (role: 'ADMIN' | 'SELLER' | 'CUSTOMER') => (req: AuthenticatedRequest, res: Response, next: () => void) => void;
   requirePermission?: (perm: PermissionKey) => (req: AuthenticatedRequest, res: Response, next: () => void) => void;
   recordActivity?: (req: AuthenticatedRequest, action: string, resource: string, summary: string, resourceId?: string) => void;
@@ -166,8 +169,11 @@ export function registerCustomerRoutes(
           },
           { timeoutMs: 6000 }
         );
-      } catch {
-        // Log internally without leaking gateway details or account existence
+      } catch (err) {
+        securityLogger.warn(
+          { purpose, err: err instanceof Error ? err.message : String(err) },
+          'SMS OTP gateway webhook delivery failed'
+        );
       }
     }
 
@@ -306,7 +312,7 @@ export function registerCustomerRoutes(
       );
       if (!target) {
         target = {
-          id: phoneCheck.normalized,
+          id: generateSecureId('cust'),
           customerCode: phoneCheck.normalized,
           name: cleanName,
           phone: phoneCheck.normalized,
@@ -472,6 +478,109 @@ export function registerCustomerRoutes(
         hasPassword: true,
       },
     });
+  });
+
+  // ---------------------------------------------------------------------------
+  // POST /api/v1/auth/customer-password-reset (C02)
+  // Completes OTP-verified self-service password reset and revokes old tokens.
+  // ---------------------------------------------------------------------------
+  router.post('/auth/customer-password-reset', authRateLimiter, async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body || {}) as {
+      phone?: string;
+      otpCode?: string;
+      newPassword?: string;
+      turnstileToken?: string;
+    };
+
+    const turnstile = await verifyTurnstileChallenge(body.turnstileToken, req.ip);
+    if (!turnstile.ok) {
+      res.status(400).json({ error: turnstile.error || 'Bot verification failed.' });
+      return;
+    }
+
+    const phoneCheck = normalizePhoneStrict(body.phone);
+    if (!phoneCheck.valid) {
+      res.status(400).json({
+        error: 'Valid 11-digit Bangladesh mobile number is required (e.g. 017XXXXXXXX).',
+      });
+      return;
+    }
+
+    const otpCode = typeof body.otpCode === 'string' ? body.otpCode.trim() : '';
+    if (!/^\d{6}$/.test(otpCode)) {
+      res.status(400).json({ error: 'A valid 6-digit verification code (OTP) is required.' });
+      return;
+    }
+
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+    const pwPolicy = validatePasswordPolicy(newPassword, 'CUSTOMER');
+    if (!pwPolicy.valid) {
+      res.status(400).json({ error: pwPolicy.error });
+      return;
+    }
+
+    const otpResult = store.sql.verifyAndConsumeOtp(
+      phoneCheck.normalized,
+      'PASSWORD_RESET',
+      sha256Hex(otpCode)
+    );
+    if (!otpResult.ok) {
+      emitStructuredAuditLog({
+        actorName: phoneCheck.normalized,
+        actorRole: 'CUSTOMER',
+        action: 'CUSTOMER_PASSWORD_RESET',
+        resource: 'customer_auth',
+        outcome: 'FAILURE',
+        ip: req.ip,
+        summary: `Rejected invalid password-reset OTP for ${phoneCheck.normalized}`,
+      });
+      res.status(403).json({ error: otpResult.error || 'Invalid or expired verification code.' });
+      return;
+    }
+
+    const nextHash = await hashPasswordScryptAsync(newPassword);
+    const nowIso = new Date().toISOString();
+    const updated = store.mutate((draft) => {
+      const cust = draft.customers.find(
+        (c) => c.phone === phoneCheck.normalized || c.customerCode === phoneCheck.normalized
+      );
+      if (!cust || cust.status === 'BLOCKED') return false;
+      const existingCred = draft.customerCredentials.find(
+        (c) => c.customerPhone === phoneCheck.normalized
+      );
+      if (existingCred) {
+        existingCred.passwordHash = nextHash;
+        existingCred.updatedAt = nowIso;
+      } else {
+        draft.customerCredentials.push({
+          customerPhone: phoneCheck.normalized,
+          passwordHash: nextHash,
+          updatedAt: nowIso,
+        });
+      }
+      cust.updatedAt = nowIso;
+      return true;
+    });
+
+    if (!updated) {
+      res.status(400).json({ error: 'Unable to reset password for this account.' });
+      return;
+    }
+
+    store.sql.bumpTokenVersion('CUSTOMER', phoneCheck.normalized);
+    store.sql.clearAuthLockout(`customer:${phoneCheck.normalized}`);
+    emitStructuredAuditLog({
+      actorName: phoneCheck.normalized,
+      actorRole: 'CUSTOMER',
+      action: 'CUSTOMER_PASSWORD_RESET',
+      resource: 'customer_auth',
+      outcome: 'SUCCESS',
+      ip: req.ip,
+      summary: `Completed OTP-verified password reset for ${phoneCheck.normalized}`,
+    });
+
+    res.json({ ok: true, message: 'Password updated successfully. Please sign in with your new password.' });
   });
 
   // ---------------------------------------------------------------------------
@@ -642,7 +751,12 @@ export function registerCustomerRoutes(
         ip: req.ip,
         summary: `Customer requested PII erasure and session revocation`,
       });
-      res.json({ erased: true });
+      res.json({
+        erased: true,
+        retainedForAccounting: true,
+        notice:
+          'Personal profile details and login credentials have been erased and sessions revoked. Historical tax/accounting invoice records are retained in accordance with Bangladesh statutory record-keeping rules.',
+      });
     }
   );
 
@@ -865,9 +979,39 @@ export function registerCustomerRoutes(
         res.status(404).json({ error: 'Order not found in your account' });
         return;
       }
-      const deliverable = (order.digitalDeliverables || []).find((d) => d.itemId === itemId);
+      if (order.paymentStatus !== 'PAID') {
+        res.status(403).json({ error: 'Payment must be verified before downloading digital items' });
+        return;
+      }
+
+      const deliverable = (order.digitalDeliverables || []).find(
+        (d) => d.itemId === itemId || d.variantId === itemId
+      );
       if (!deliverable || !deliverable.unlocked) {
         res.status(403).json({ error: 'Digital file is not unlocked for this order' });
+        return;
+      }
+
+      // D04: Serve real uploaded binary asset when present in SQL digital_assets
+      const binaryAsset = store.sql.getDigitalAsset(deliverable.productId, deliverable.variantId);
+      if (binaryAsset && deps.storage) {
+        const assetPath = deps.storage.resolveSafePath(binaryAsset.storageRelPath);
+        if (fs.existsSync(assetPath)) {
+          const safeFile = sanitizeDownloadFilename(binaryAsset.originalFilename);
+          res.setHeader('Content-Type', binaryAsset.mimeType || 'application/octet-stream');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.setHeader('X-Asset-SHA256', binaryAsset.sha256);
+          res.setHeader('Content-Disposition', `attachment; filename="${safeFile}"`);
+          fs.createReadStream(assetPath).pipe(res);
+          return;
+        }
+      }
+
+      if (process.env.NODE_ENV === 'production') {
+        res.status(409).json({
+          error:
+            'Binary digital file is not yet uploaded for this product. Please contact BahariMart support.',
+        });
         return;
       }
 
