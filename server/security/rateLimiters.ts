@@ -95,7 +95,15 @@ export async function verifyTurnstileChallenge(
   remoteIp?: string
 ): Promise<{ ok: boolean; skipped?: boolean; error?: string }> {
   const secret = process.env.TURNSTILE_SECRET_KEY?.trim();
+  const requireTurnstile = process.env.REQUIRE_TURNSTILE === 'true';
   if (!secret) {
+    if (requireTurnstile) {
+      return {
+        ok: false,
+        error:
+          'Bot protection is enforced (REQUIRE_TURNSTILE=true) but TURNSTILE_SECRET_KEY is not configured on the server.',
+      };
+    }
     return { ok: true, skipped: true };
   }
   const cleanToken = (token || '').trim();

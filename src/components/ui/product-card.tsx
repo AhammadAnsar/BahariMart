@@ -177,7 +177,7 @@ const DEFAULT_LABELS: ProductCardLabels = {
  * -----------------------------------------------------------------------------------------------*/
 
 const surface =
-  'text-[0.875rem]/[1.25rem] tracking-[-0.003em] text-[#232930] rounded-[4px] bg-white border border-[#DFDDD6] hover:border-[#F2852A]/70 hover:shadow-[0_6px_20px_rgba(35,41,48,0.08)] flex min-w-0 transition-all duration-150';
+  'text-[0.875rem]/[1.25rem] tracking-[-0.003em] text-[#18181B] rounded-xl bg-white border border-[#E5E4DF] hover:border-[#14532D]/45 hover:shadow-[0_6px_18px_rgba(20,83,45,0.07)] flex min-w-0 transition-all duration-150';
 
 type ButtonVariant = 'solid' | 'outline' | 'ghost' | 'subtle';
 type ButtonSize = 'xs' | 'sm' | 'md' | 'lg' | 'icon-xs' | 'icon-sm' | 'icon-md' | 'icon-lg';
@@ -558,7 +558,7 @@ function Price({
     <span className="flex flex-wrap items-baseline gap-x-1.5 tabular-nums">
       <span
         className={cn(
-          'text-[#F2852A] font-bold',
+          'text-[#14532D] font-bold',
           large
             ? 'text-[1.0625rem]/[1.5rem] tracking-[-0.015em]'
             : 'text-[0.9375rem]/[1.4rem] tracking-[-0.006em]'
@@ -569,11 +569,11 @@ function Price({
       </span>
       {onSale ? (
         <>
-          <span className="text-[0.78rem]/[1.2rem] text-[#8A8A8A] line-through">
+          <span className="text-[0.78rem]/[1.2rem] text-[#71717A] line-through">
             <span className="sr-only">{labels.regularPrice} </span>
             {formatAmount(price)}
           </span>
-          <span className="px-1.5 py-0.5 rounded-[3px] bg-[#32B97E] text-white text-[0.68rem]/[1rem] font-semibold">
+          <span className="px-1.5 py-0.5 rounded bg-[#FEF6EC] text-[#B45309] border border-[#F5D5AD] text-[0.68rem]/[1rem] font-bold">
             {labels.percentOff(off)}
           </span>
         </>
@@ -1130,7 +1130,7 @@ export function ProductCard({
       <span className="relative block">
         {imageSurface('aspect-[4/3] w-full')}
         {badge ? (
-          <span className="bg-[#F2852A] text-white text-[0.68rem]/[1rem] rounded-[3px] absolute start-2 top-2 inline-flex h-5 items-center px-1.5 font-semibold max-w-[60%] truncate shadow-xs">
+          <span className="bg-[#14532D] text-white text-[0.68rem]/[1rem] rounded-md absolute start-2 top-2 inline-flex h-5 items-center px-1.5 font-semibold max-w-[60%] truncate shadow-xs">
             {badge}
           </span>
         ) : null}

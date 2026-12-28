@@ -6,15 +6,15 @@ export type CommerceCtaVariant = 'shop' | 'cart' | 'buy';
 export type CommerceCtaSize = 'xs' | 'sm' | 'md' | 'lg';
 
 const BASE_CTA_CLASSES =
-  'relative inline-flex items-center justify-center gap-1.5 rounded-[4px] font-semibold tracking-[0.01em] transition-colors duration-150 select-none cursor-pointer active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100';
+  'relative inline-flex items-center justify-center gap-1.5 rounded-lg font-semibold tracking-[0.005em] transition-colors duration-150 select-none cursor-pointer active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed disabled:active:scale-100';
 
 const VARIANT_CLASSES: Record<CommerceCtaVariant, string> = {
   shop:
-    'bg-[#F2852A] hover:bg-[#D96F17] text-white border border-[#F2852A] hover:border-[#D96F17] focus-visible:ring-[#F2852A]',
+    'bg-[#14532D] hover:bg-[#0F3F22] text-white border border-[#14532D] hover:border-[#0F3F22] focus-visible:ring-[#14532D]',
   cart:
-    'bg-white hover:bg-[#F2852A] text-[#F2852A] hover:text-white border border-[#F2852A] focus-visible:ring-[#F2852A]',
+    'bg-white hover:bg-[#EDF5F0] text-[#14532D] border border-[#14532D]/35 hover:border-[#14532D] focus-visible:ring-[#14532D]',
   buy:
-    'bg-[#05211F] hover:bg-[#0D5652] text-white border border-[#05211F] hover:border-[#0D5652] focus-visible:ring-[#0D5652]',
+    'bg-[#14532D] hover:bg-[#0F3F22] text-white border border-[#14532D] hover:border-[#0F3F22] focus-visible:ring-[#14532D]',
 };
 
 const SIZE_CLASSES: Record<CommerceCtaSize, string> = {

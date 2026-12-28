@@ -1,0 +1,40 @@
+{
+  "id": "/",
+  "name": "BahariMart — Bangladesh Multi-Vendor Marketplace",
+  "short_name": "BahariMart",
+  "description": "Shop authentic Bangladeshi pantry foods, books, digital assets, and essentials from verified sellers across Bangladesh.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#14532D",
+  "background_color": "#FAFAF8",
+  "lang": "en-BD",
+  "categories": ["shopping", "books", "food"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

@@ -1,26 +1,29 @@
 # BahariMart Design System & Visual Constitution
 
 ## 1. Visual Philosophy
-BahariMart synthesizes three proven Bangladeshi commerce strengths while stripping away template noise:
-- **Ghorer Bazar**: High-trust, natural organic pantry presentation with zero friction to add items and inspect origin.
-- **Rokomari**: Superfast catalog browsing, Bengali + English + Banglish transliteration search, and clear publisher/producer attribution.
-- **Cartup**: Structured multi-vendor order splitting, seller isolation, and transparent commission & payout ledgers.
+BahariMart is an original, Bangladesh-first, multi-vendor commerce marketplace built on **Editorial Commerce** principles:
+- **Intelligent Discovery**: Fast bilingual (Bengali + English + Banglish + typo-tolerant) search, dynamic category hierarchy, and structured server-side faceted filtering.
+- **High-Trust Presentation**: Authentic origin, unit pricing, author/publisher metadata, warranty terms, and verified seller attribution without fabricated claims.
+- **Zero-Friction Conversion**: Scannable purchase modules, clear division-based delivery estimates, and transparent payment options (COD, bKash, Nagad, SSLCommerz).
+- **Anti-AI Slop Discipline**: No generic gradients, no decorative pulsing dots, no fake reviews or countdowns, and automatic hiding of empty, unpublished, or expired blocks.
 
-## 2. Color Palette (60-30-10 Budget)
-Zero purple gradients or neon accents. Strict warm neutral foundation with one disciplined botanical forest accent:
-- **60% Dominant Neutral Canvas**: `#FAFAF8` (Warm Paper)
-- **30% Structural Surfaces & Borders**: `#FFFFFF` (Crisp Card Surface), `#F3F2EE` (Subdued Sand Panel), `#E5E4DF` (1px Hairline Border)
-- **Typography Ink**: `#18181B` (Primary), `#52525B` (Secondary), `#71717A` (Muted)
-- **10% Primary Action Accent**: `#14532D` (Botanical Forest Green, hover `#0F3F22`)
+## 2. Color Palette (Strict 60-30-10 Budget)
+- **Primary Brand**: Forest Green `#14532D` (Hover `#0F3F22`, Soft Tint `#EDF5F0`, Border Tint `#C5DFCF`)
+- **Accent**: Warm Amber `#B45309` (Hover `#92400E`, Soft Tint `#FEF6EC`, Border Tint `#F5D5AD`)
+- **Canvas Background**: Warm Paper `#FAFAF8`
+- **Card Surface**: Crisp White `#FFFFFF`
+- **Subtle Panel / Surface Alt**: Warm Sand `#F3F2EE`
+- **Text Hierarchy**: Ink `#18181B`, Secondary `#52525B`, Muted `#71717A`
+- **Hairline Border**: `#E5E4DF`
+- **Semantic Status**: Success `#15803D`, Warning `#B45309`, Danger `#DC2626`, Info `#1D4ED8`
 
 ## 3. Typography
-- **Display & Bengali Editorial**: `Noto Serif Bengali` (weights 400, 600, 700)
-- **UI & Body Prose**: `Plus Jakarta Sans` (weights 400, 500, 600, 700)
-- **Financial & SKU Numerals**: `JetBrains Mono` with `font-variant-numeric: tabular-nums`
+- **English UI**: `Manrope` (weights 400, 500, 600, 700, 800)
+- **Bengali UI**: `Noto Sans Bengali` (weights 400, 500, 600, 700)
+- **Editorial / Headings**: `Manrope` + `Noto Serif Bengali` (weights 500, 600, 700)
+- **Financial & SKU Numerals**: `tabular-nums` (`font-variant-numeric: tabular-nums`) with `IBM Plex Mono` for SKUs/codes.
 
-## 4. Layout & Anti-Slop Rules
-- **3-Zone Top Bar Contract**: `[BahariMart Wordmark] — [4 Single-Line Nav Links] — [Bag (N)]`. No taglines, pulsing dots, or badges in the header.
-- **Asymmetric Editorial Grid**: 12-column editorial hero split (`7 cols` value proposition + `5 cols` `object-cover` hero visual), followed by a 4-column operations strip and asymmetric 7/5 curated pillars before the uniform `4:3` product catalog grid.
-- **Zero-Pill Metadata**: Category, vendor, and stock tags render as plain unboxed text separated by `·`.
-- **Motion Budget**: Zero scroll fade-in reveal animations. Routine interactive feedback settles in `<= 150ms` using `transform` or `opacity` only, honoring `prefers-reduced-motion`.
-- **Single-Elevation Depth**: Flat surfaces with `1px solid #E5E4DF` borders; never nest cards within cards or use thick left accent stripes.
+## 4. Layout & Accessibility Contract
+- **Compact Utility Header**: Forest Green utility strip with Bangladesh delivery division selector, hotline, and EN/বাংলা toggle; main navigation row with brand mark, server-backed autocomplete search bar, account, wishlist, and cart; DB-driven parent/child category mega menu.
+- **Mobile-First Dock**: Clean white bottom navigation bar with Forest Green active indicator and safe-area padding (`Home | Categories | Cart | Wishlist | Account`), automatically hidden on PDP, Checkout, Admin, and Seller routes.
+- **Single-Elevation Depth**: Crisp `1px solid #E5E4DF` hairline borders, `rounded-xl` cards, `rounded-lg` buttons, and restrained transitions (`<= 150ms`) honoring `prefers-reduced-motion`.

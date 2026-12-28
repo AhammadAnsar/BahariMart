@@ -31,6 +31,9 @@ import {
 
 import type { PermissionKey } from '../../src/shared/financeAndAccess';
 import { publicWriteRateLimiter } from '../security/rateLimiters';
+import { PimRepository } from '../db/pimRepository';
+import { wouldCreateCategoryCycle } from '../../src/shared/pimEngine';
+import { generateSecureId } from '../security/crypto';
 
 type RequireRoleMiddleware = (
   role: SessionClaims['role']
@@ -308,6 +311,7 @@ export function registerProductCatalogCrudRoutes(
     }
 
     try {
+      let changedSlug: { from: string; to: string; id: string } | null = null;
       const updated = store.mutate((draft) => {
         const cat = draft.categories.find((c) => c.id === id);
         if (!cat) throw new Error('Category not found');
@@ -325,8 +329,8 @@ export function registerProductCatalogCrudRoutes(
         if (body.parentId !== undefined) {
           if (!body.parentId) {
             cat.parentId = null;
-          } else if (body.parentId === id) {
-            throw new Error('A category cannot be its own parent');
+          } else if (wouldCreateCategoryCycle(id, body.parentId, draft.categories)) {
+            throw new Error('Circular category hierarchy is not allowed');
           } else if (draft.categories.some((c) => c.id === body.parentId)) {
             cat.parentId = body.parentId;
           }
@@ -335,6 +339,10 @@ export function registerProductCatalogCrudRoutes(
         if (typeof body.descriptionBn === 'string') cat.descriptionBn = body.descriptionBn.trim();
         if (body.imageUrl !== undefined) cat.imageUrl = body.imageUrl?.trim() ? body.imageUrl.trim() : null;
         cat.updatedAt = new Date().toISOString();
+
+        if (oldSlug !== cat.slug) {
+          changedSlug = { from: oldSlug, to: cat.slug, id: cat.id };
+        }
 
         // Sync renamed category across matching products
         for (const prod of draft.products) {
@@ -346,6 +354,18 @@ export function registerProductCatalogCrudRoutes(
         }
         return cat;
       });
+      if (changedSlug) {
+        const pim = new PimRepository(store.sql);
+        const slugChange = changedSlug as { from: string; to: string; id: string };
+        pim.upsertCatalogRedirect({
+          id: generateSecureId('redir'),
+          entityType: 'CATEGORY',
+          entityId: slugChange.id,
+          sourcePath: `/category/${slugChange.from}`,
+          targetPath: `/category/${slugChange.to}`,
+          statusCode: 301,
+        });
+      }
       cache.invalidatePrefix('catalog:');
       res.json({ category: updated });
     } catch (err) {
@@ -584,7 +604,8 @@ export function registerProductCatalogCrudRoutes(
           comment: body.comment!.trim().slice(0, 1000),
           status:
             body.status && ALLOWED_REVIEW_STATUSES.has(body.status) ? body.status : 'APPROVED',
-          verifiedPurchase: Boolean(body.verifiedPurchase),
+          // D09: Never allow manual spoofing of verifiedPurchase; derive strictly from delivered orders
+          verifiedPurchase: false,
           adminReply: (body.adminReply || '').trim().slice(0, 600),
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -614,7 +635,7 @@ export function registerProductCatalogCrudRoutes(
         if (typeof body.rating === 'number' && Number.isFinite(body.rating) && body.rating >= 1 && body.rating <= 5) {
           rev.rating = Math.round(body.rating);
         }
-        if (typeof body.verifiedPurchase === 'boolean') rev.verifiedPurchase = body.verifiedPurchase;
+        // D09: verifiedPurchase is immutable server-derived evidence and cannot be overridden via admin PATCH
         rev.updatedAt = new Date().toISOString();
         return rev;
       });

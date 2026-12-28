@@ -41,8 +41,16 @@ export interface StructuredAuditEvent {
   metadata?: Record<string, unknown>;
 }
 
+export function resolveAuditLogLevel(
+  outcome: StructuredAuditEvent['outcome'],
+  nodeEnv: string | undefined = process.env.NODE_ENV
+): 'info' | 'warn' {
+  if (outcome === 'SUCCESS') return 'info';
+  return nodeEnv === 'production' ? 'warn' : 'info';
+}
+
 export function emitStructuredAuditLog(event: StructuredAuditEvent): void {
-  const level = event.outcome === 'SUCCESS' ? 'info' : 'warn';
+  const level = resolveAuditLogLevel(event.outcome);
   securityLogger[level](
     {
       audit: true,

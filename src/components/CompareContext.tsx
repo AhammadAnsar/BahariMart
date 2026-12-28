@@ -1,4 +1,12 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { GitCompareArrows, ShoppingCart, X } from 'lucide-react';
 import {
   getProductType,
@@ -7,6 +15,8 @@ import {
   type Language,
   type ProductRecord,
 } from '../shared/commerce';
+import type { ProductComparisonMatrix } from '../shared/pimEngine';
+import { api } from '../lib/api';
 import { formatBdtPrice } from '../shared/productCardModel';
 import { formatNumber, localizeSellerName } from '../shared/localeFormat';
 import { ProductPlateVisual } from './ProductPlateVisual';
@@ -38,6 +48,28 @@ export function CompareProvider({
 }) {
   const [items, setItems] = useState<ProductRecord[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
+  const [compareMatrix, setCompareMatrix] = useState<ProductComparisonMatrix | null>(null);
+  const [diffOnly, setDiffOnly] = useState(false);
+
+  useEffect(() => {
+    if (!modalOpen || items.length < 2) {
+      setCompareMatrix(null);
+      return;
+    }
+    const controller = new AbortController();
+    api
+      .compareCatalogProducts(
+        items.map((i) => i.id),
+        controller.signal
+      )
+      .then((res) => {
+        if (!controller.signal.aborted) setCompareMatrix(res);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setCompareMatrix(null);
+      });
+    return () => controller.abort();
+  }, [modalOpen, items]);
 
   const isCompared = useCallback(
     (productId: string) => items.some((item) => item.id === productId),
@@ -286,6 +318,96 @@ export function CompareProvider({
                   );
                 })}
               </div>
+
+              {/* Category-Aware Authoritative Specification Comparison Table */}
+              {compareMatrix && compareMatrix.rows.length > 0 && (
+                <div className="mt-6 pt-5 border-t border-[#E5E7EB] space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#18181B]">
+                        {lang === 'bn'
+                          ? 'প্রযুক্তিগত স্পেসিফিকেশন তুলনা'
+                          : 'Authoritative Specification Comparison'}
+                      </h3>
+                      {compareMatrix.mixedCategories && (
+                        <p className="text-[11px] text-[#B45309] mt-0.5">
+                          {lang === 'bn'
+                            ? 'পণ্যগুলো ভিন্ন ক্যাটাগরির — অনুপস্থিত তথ্য "তথ্য নেই" হিসেবে দেখানো হয়েছে।'
+                            : 'Products span different categories — missing fields are honestly marked Unknown.'}
+                        </p>
+                      )}
+                    </div>
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-[#18181B] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={diffOnly}
+                        onChange={(e) => setDiffOnly(e.target.checked)}
+                      />
+                      <span>
+                        {lang === 'bn' ? 'শুধু পার্থক্য দেখান' : 'Highlight differences only'}
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="overflow-x-auto border border-[#E5E7EB] rounded-xl">
+                    <table className="w-full text-xs text-left border-collapse">
+                      <thead>
+                        <tr className="bg-[#FAFAF8] border-b border-[#E5E7EB]">
+                          <th className="py-2.5 px-3 font-semibold text-[#52525B] w-44">
+                            {lang === 'bn' ? 'স্পেসিফিকেশন' : 'Specification'}
+                          </th>
+                          {compareMatrix.products.map((p) => (
+                            <th key={p.id} className="py-2.5 px-3 font-semibold text-[#18181B]">
+                              {lang === 'bn' ? p.titleBn : p.titleEn}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[#E5E7EB]">
+                        {compareMatrix.rows
+                          .filter((r) => !diffOnly || r.hasDifference)
+                          .map((row) => (
+                            <tr
+                              key={row.attributeId}
+                              className={row.hasDifference ? 'bg-[#FFFBEB]/60' : 'bg-white'}
+                            >
+                              <td className="py-2 px-3 font-medium text-[#52525B] border-r border-[#E5E7EB]">
+                                {lang === 'bn' ? row.nameBn : row.nameEn}
+                                {row.unit && (
+                                  <span className="text-[10px] text-[#71717A] ml-1">
+                                    ({row.unit})
+                                  </span>
+                                )}
+                              </td>
+                              {compareMatrix.products.map((p) => {
+                                const cell = row.valuesByProductId[p.id];
+                                const isUnknown = !cell || !cell.known;
+                                return (
+                                  <td
+                                    key={p.id}
+                                    className={`py-2 px-3 ${
+                                      isUnknown
+                                        ? 'text-[#71717A] italic'
+                                        : 'text-[#18181B] font-medium'
+                                    }`}
+                                  >
+                                    {isUnknown
+                                      ? lang === 'bn'
+                                        ? 'তথ্য নেই'
+                                        : 'Unknown'
+                                      : lang === 'bn'
+                                        ? cell.displayBn
+                                        : cell.displayEn}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

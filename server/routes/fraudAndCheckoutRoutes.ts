@@ -31,9 +31,10 @@ interface FraudRoutesDeps {
 export function registerFraudAndCheckoutRoutes(router: Router, deps: FraudRoutesDeps) {
   const { store, requirePermission, recordActivity } = deps;
 
-  // Public: Live Incomplete Checkout Recorder (HelloSquare parity — captures draft as soon as valid BD phone is typed)
+  // Public: Live Incomplete Checkout Recorder (C12 hardened: session-scoped token, TTL cap, anti-overwrite)
   router.post('/checkout/incomplete', publicWriteRateLimiter, (req: Request, res: Response) => {
     const body = (req.body ?? {}) as {
+      checkoutSessionToken?: string;
       phone?: string;
       customerName?: string;
       email?: string;
@@ -84,8 +85,28 @@ export function registerFraudAndCheckoutRoutes(router: Router, deps: FraudRoutes
       return;
     }
 
+    const nowMs = Date.now();
+    const ttlCutoffMs = nowMs - 7 * 24 * 60 * 60 * 1000;
+    const providedSessionToken =
+      typeof body.checkoutSessionToken === 'string' ? body.checkoutSessionToken.trim() : '';
+
     let savedId: string | null = null;
+    let conflict = false;
     store.mutate((draft) => {
+      // C12: Enforce 7-day TTL and 500-record retention cap
+      draft.incompleteCheckouts = draft.incompleteCheckouts
+        .filter((rec) => rec.status === 'CONVERTED' || Date.parse(rec.updatedAt || rec.createdAt) >= ttlCutoffMs)
+        .slice(0, 500);
+
+      const existingOpen = draft.incompleteCheckouts.find(
+        (rec) => rec.phone === phoneCheck.normalized && (rec.status === 'STARTED' || rec.status === 'CONTACTED')
+      );
+      // If an active draft already exists for this phone and caller supplies a mismatched session token, refuse overwrite
+      if (existingOpen && providedSessionToken && providedSessionToken !== existingOpen.id) {
+        conflict = true;
+        return;
+      }
+
       const { list, record } = upsertIncompleteCheckout(draft.incompleteCheckouts, {
         phone: phoneCheck.normalized,
         customerName: typeof body.customerName === 'string' ? body.customerName.slice(0, 120) : '',
@@ -97,11 +118,22 @@ export function registerFraudAndCheckoutRoutes(router: Router, deps: FraudRoutes
         items: resolvedItems,
         subtotalBdt,
       });
-      draft.incompleteCheckouts = list;
+      draft.incompleteCheckouts = list.slice(0, 500);
       savedId = record?.id ?? null;
     });
 
-    res.status(200).json({ recorded: Boolean(savedId), id: savedId });
+    if (conflict) {
+      res.status(409).json({
+        error: 'Checkout draft session mismatch; refusing unauthorized overwrite.',
+      });
+      return;
+    }
+
+    res.status(200).json({
+      recorded: Boolean(savedId),
+      id: savedId,
+      checkoutSessionToken: savedId,
+    });
   });
 
   // Public: Safe non-PII Checkout Risk Preview (tells shopper early if COD is restricted)

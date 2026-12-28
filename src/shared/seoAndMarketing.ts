@@ -107,9 +107,10 @@ export interface NewsletterCampaignRecord {
   subject: string;
   previewText: string;
   bodyText: string;
-  status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT';
+  status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT' | 'FAILED';
   recipientCount: number;
   sentAt: string | null;
+  lastError?: string;
   createdAt: string;
 }
 
@@ -189,6 +190,10 @@ export function generateSitemapXml(
   options?: {
     sellers?: SellerRecord[];
     categories?: Array<{ slug: string; updatedAt?: string }>;
+    brands?: Array<{ slug: string; updatedAt?: string }>;
+    collections?: Array<{ slug: string; seoIndexable?: boolean; status?: string; updatedAt?: string }>;
+    promotions?: Array<{ slug: string; publicVisible?: boolean; status?: string; updatedAt?: string }>;
+    bundles?: Array<{ slug: string; status?: string; updatedAt?: string }>;
   }
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, '');
@@ -220,6 +225,38 @@ export function generateSitemapXml(
         '0.8',
         cat.updatedAt?.slice(0, 10)
       );
+    }
+  }
+
+  if (Array.isArray(options?.brands)) {
+    for (const b of options.brands) {
+      if (!b.slug) continue;
+      addUrl(`${cleanBase}/brand/${encodeURIComponent(b.slug)}`, '0.7', b.updatedAt?.slice(0, 10));
+    }
+  }
+
+  if (Array.isArray(options?.collections)) {
+    for (const col of options.collections) {
+      if (!col.slug || col.status !== 'ACTIVE' || col.seoIndexable === false) continue;
+      addUrl(
+        `${cleanBase}/collection/${encodeURIComponent(col.slug)}`,
+        '0.8',
+        col.updatedAt?.slice(0, 10)
+      );
+    }
+  }
+
+  if (Array.isArray(options?.promotions)) {
+    for (const pr of options.promotions) {
+      if (!pr.slug || pr.status !== 'ACTIVE' || pr.publicVisible === false) continue;
+      addUrl(`${cleanBase}/offer/${encodeURIComponent(pr.slug)}`, '0.7', pr.updatedAt?.slice(0, 10));
+    }
+  }
+
+  if (Array.isArray(options?.bundles)) {
+    for (const bn of options.bundles) {
+      if (!bn.slug || bn.status !== 'ACTIVE') continue;
+      addUrl(`${cleanBase}/bundle/${encodeURIComponent(bn.slug)}`, '0.7', bn.updatedAt?.slice(0, 10));
     }
   }
 

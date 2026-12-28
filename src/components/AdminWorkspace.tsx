@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   BookOpen,
@@ -47,6 +47,10 @@ import { AdminAccessView } from './admin/AdminAccessView';
 import { AdminIntegrationsView } from './admin/AdminIntegrationsView';
 import { AdminSettingsView } from './admin/AdminSettingsView';
 import { AdminFraudCheckView } from './admin/AdminFraudCheckView';
+
+const AdminPimHub = lazy(() =>
+  import('./admin/AdminPimHub').then((m) => ({ default: m.AdminPimHub }))
+);
 
 function AdminProductThumb({ product }: { product: ProductRecord }) {
   const [failed, setFailed] = useState(false);
@@ -457,7 +461,7 @@ export function AdminWorkspace({
                 {statusLoading
                   ? 'Verifying administrator authentication mode...'
                   : needsSetup
-                    ? 'প্রথমবার অ্যাডমিন পাসকোড সেট করুন (কমপক্ষে ৬ অক্ষর) — Set your initial administrator passcode to unlock the dashboard.'
+                    ? 'প্রথমবার অ্যাডমিন পাসকোড সেট করুন (কমপক্ষে ১২ অক্ষর) — Set your initial administrator passcode (at least 12 characters) to unlock the dashboard.'
                     : 'আপনার অ্যাডমিন পাসকোড দিয়ে লগইন করুন — Enter your administrator passcode to access analytics, products, orders, and vendors.'}
               </p>
             </div>
@@ -469,11 +473,11 @@ export function AdminWorkspace({
                 </p>
                 <p className="mt-1 text-[#334155]">
                   পাসকোডটি বর্তমানে সার্ভারের{' '}
-                  <span className="font-mono-tabular font-semibold">ADMIN_PASSCODE</span> সিক্রেট
-                  থেকে নেওয়া হচ্ছে। পাসকোড ভুলে গেলে বা বদলাতে চাইলে AI Studio-র{' '}
-                  <strong>Settings → Secrets</strong> থেকে{' '}
+                  <span className="font-mono-tabular font-semibold">ADMIN_PASSCODE</span> এনভায়রনমেন্ট
+                  ভেরিয়েবল থেকে নেওয়া হচ্ছে। পাসকোড ভুলে গেলে বা বদলাতে চাইলে সার্ভারের{' '}
+                  <strong>Environment Secrets</strong> থেকে{' '}
                   <span className="font-mono-tabular">ADMIN_PASSCODE</span> আপডেট বা খালি করে
-                  রিলোড করুন।
+                  সার্ভার রিস্টার্ট করুন।
                 </p>
               </div>
             )}
@@ -1357,6 +1361,33 @@ export function AdminWorkspace({
             setError(msg);
           }}
         />
+      )}
+
+      {/* VIEW 4F-2: Unified PIM, Merchandising, Offers, Feeds & Readiness Hub */}
+      {tab === 'pim-hub' && (
+        <Suspense
+          fallback={
+            <div className="bg-white border border-[#E5E4DF] rounded-xl p-8 text-center text-xs text-[#52525B]">
+              Loading Unified PIM & Merchandising Hub…
+            </div>
+          }
+        >
+          <AdminPimHub
+            overview={overview}
+            onRefresh={async () => {
+              await loadOverview();
+              onCatalogMutated();
+            }}
+            onNotice={(msg) => {
+              setError(null);
+              setNotice(msg);
+            }}
+            onError={(msg) => {
+              setNotice(null);
+              setError(msg);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* VIEW 4G: Unified Analytics & Reports */}

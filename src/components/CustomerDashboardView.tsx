@@ -155,7 +155,7 @@ export function CustomerDashboardView({
   const { ids: wishlistIds, toggleWishlist } = useWishlist();
 
   const [tokenReady, setTokenReady] = useState<boolean>(() => Boolean(getCustomerToken()));
-  const [authMode, setAuthMode] = useState<'login' | 'register'>(initialPhone ? 'register' : 'login');
+  const [authMode, setAuthMode] = useState<'login' | 'register' | 'reset'>(initialPhone ? 'register' : 'login');
   const [authPhone, setAuthPhone] = useState(initialPhone);
   const [authPassword, setAuthPassword] = useState('');
   const [authName, setAuthName] = useState('');
@@ -248,12 +248,12 @@ export function CustomerDashboardView({
     }
   }, [loadDashboard]);
 
-  const handleRequestOtp = async () => {
+  const handleRequestOtp = async (purpose: 'CUSTOMER_CLAIM' | 'PASSWORD_RESET' = 'CUSTOMER_CLAIM') => {
     setOtpBusy(true);
     setAuthError(null);
     setOtpStatusMessage(null);
     try {
-      const otpRes = await api.requestCustomerOtp(authPhone);
+      const otpRes = await api.requestCustomerOtp(authPhone, purpose);
       setOtpRequired(true);
       setOtpStatusMessage(
         otpRes.devOtpCode
@@ -279,10 +279,30 @@ export function CustomerDashboardView({
       if (authMode === 'login') {
         const res = await api.customerLogin(authPhone, authPassword);
         setCustomerToken(res.token);
+        setAuthPassword('');
+        await loadDashboard();
+      } else if (authMode === 'reset') {
+        const cleanOtp = authOtpCode
+          .replace(/[০-৯]/g, (ch) => String(ch.charCodeAt(0) - 0x09e6))
+          .trim();
+        await api.customerPasswordReset({
+          phone: authPhone,
+          otpCode: cleanOtp,
+          newPassword: authPassword,
+        });
+        setAuthMode('login');
+        setAuthPassword('');
+        setAuthOtpCode('');
+        setOtpRequired(false);
+        setOtpStatusMessage(
+          lang === 'bn'
+            ? 'পাসওয়ার্ড আপডেট হয়েছে। নতুন পাসওয়ার্ড দিয়ে লগইন করুন।'
+            : 'Password updated successfully. Please sign in with your new password.'
+        );
       } else {
-        const cleanOtp = authOtpCode.replace(/[০-৯]/g, (ch) =>
-          String(ch.charCodeAt(0) - 0x09e6)
-        ).trim();
+        const cleanOtp = authOtpCode
+          .replace(/[০-৯]/g, (ch) => String(ch.charCodeAt(0) - 0x09e6))
+          .trim();
         const res = await api.customerRegister({
           phone: authPhone,
           password: authPassword,
@@ -294,9 +314,9 @@ export function CustomerDashboardView({
         setOtpRequired(false);
         setAuthOtpCode('');
         setOtpStatusMessage(null);
+        setAuthPassword('');
+        await loadDashboard();
       }
-      setAuthPassword('');
-      await loadDashboard();
     } catch (err) {
       if (authMode === 'register' && err instanceof ApiRequestError && err.requiresOtp) {
         setOtpRequired(true);
@@ -554,7 +574,7 @@ export function CustomerDashboardView({
     if (loadingDash) {
       return (
         <main className="max-w-[1040px] mx-auto px-4 sm:px-6 py-16 flex flex-col items-center justify-center gap-3 text-zinc-500">
-          <Loader2 className="w-6 h-6 animate-spin text-[#1C2E3F]" aria-hidden="true" />
+          <Loader2 className="w-6 h-6 animate-spin text-[#14532D]" aria-hidden="true" />
           <p className="text-sm">
             {lang === 'bn' ? 'আপনার অ্যাকাউন্ট লোড হচ্ছে...' : 'Loading your account...'}
           </p>
@@ -565,14 +585,18 @@ export function CustomerDashboardView({
     return (
       <main className="max-w-[400px] mx-auto px-4 py-14 sm:py-24">
         <div className="bg-white border border-zinc-200/90 rounded-2xl shadow-[0_8px_28px_rgba(28,46,63,0.05)] p-6 sm:p-8 space-y-5">
-          <h1 className="font-editorial text-2xl font-bold text-[#1C2E3F] text-center">
+          <h1 className="font-editorial text-2xl font-bold text-[#14532D] text-center">
             {authMode === 'login'
               ? lang === 'bn'
                 ? 'লগইন'
                 : 'Sign In'
-              : lang === 'bn'
-                ? 'রেজিস্টার'
-                : 'Register'}
+              : authMode === 'reset'
+                ? lang === 'bn'
+                  ? 'পাসওয়ার্ড রিসেট'
+                  : 'Reset Password'
+                : lang === 'bn'
+                  ? 'রেজিস্টার'
+                  : 'Register'}
           </h1>
 
           {(authError || dashError) && (
@@ -582,21 +606,38 @@ export function CustomerDashboardView({
             >
               <p>{authError || dashError}</p>
               {authMode === 'login' && authError && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAuthMode('register');
-                    setAuthError(null);
-                    setOtpRequired(false);
-                    setAuthOtpCode('');
-                    setOtpStatusMessage(null);
-                  }}
-                  className="font-semibold text-[#1C2E3F] underline underline-offset-2 hover:text-[#142230] cursor-pointer"
-                >
-                  {lang === 'bn'
-                    ? 'প্রথমবার লগইন করছেন বা গেস্ট অর্ডার দিয়েছেন? নতুন অ্যাকাউন্ট তৈরি করুন →'
-                    : 'First time here or ordered as a guest? Create your account →'}
-                </button>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('register');
+                      setAuthError(null);
+                      setOtpRequired(false);
+                      setAuthOtpCode('');
+                      setOtpStatusMessage(null);
+                    }}
+                    className="font-semibold text-[#14532D] underline underline-offset-2 hover:text-[#0F3F22] cursor-pointer"
+                  >
+                    {lang === 'bn'
+                      ? 'নতুন অ্যাকাউন্ট তৈরি করুন →'
+                      : 'Create an account →'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthMode('reset');
+                      setAuthError(null);
+                      setOtpRequired(true);
+                      setAuthOtpCode('');
+                      setOtpStatusMessage(null);
+                    }}
+                    className="font-semibold text-[#B45309] underline underline-offset-2 hover:text-[#92400E] cursor-pointer"
+                  >
+                    {lang === 'bn'
+                      ? 'পাসওয়ার্ড ভুলে গেছেন?'
+                      : 'Forgot password?'}
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -631,7 +672,7 @@ export function CustomerDashboardView({
                   value={authPhone}
                   onChange={(e) => setAuthPhone(e.target.value)}
                   placeholder="017XXXXXXXX"
-                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] bg-[#FAF9F6] focus:bg-white text-sm font-mono-tabular text-zinc-900 focus:outline-none transition-colors"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-zinc-200 focus:border-[#14532D] bg-[#FAFAF8] focus:bg-white text-sm font-mono-tabular text-zinc-900 focus:outline-none transition-colors"
                 />
               </div>
             </div>
@@ -652,7 +693,7 @@ export function CustomerDashboardView({
                     value={authName}
                     onChange={(e) => setAuthName(e.target.value)}
                     placeholder={lang === 'bn' ? 'আপনার নাম' : 'Your name'}
-                    className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] bg-[#FAF9F6] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
+                    className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#14532D] bg-[#FAFAF8] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
                   />
                 </div>
                 <div>
@@ -669,7 +710,7 @@ export function CustomerDashboardView({
                     value={authEmail}
                     onChange={(e) => setAuthEmail(e.target.value)}
                     placeholder="you@example.com"
-                    className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] bg-[#FAF9F6] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
+                    className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#14532D] bg-[#FAFAF8] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
                   />
                 </div>
               </>
@@ -680,7 +721,13 @@ export function CustomerDashboardView({
                 htmlFor="cust-auth-password"
                 className="block text-xs font-semibold text-zinc-700 mb-1.5"
               >
-                {lang === 'bn' ? 'পাসওয়ার্ড' : 'Password'}
+                {authMode === 'reset'
+                  ? lang === 'bn'
+                    ? 'নতুন পাসওয়ার্ড'
+                    : 'New Password'
+                  : lang === 'bn'
+                    ? 'পাসওয়ার্ড'
+                    : 'Password'}
               </label>
               <div className="relative">
                 <KeyRound
@@ -691,15 +738,15 @@ export function CustomerDashboardView({
                   id="cust-auth-password"
                   type="password"
                   required
-                  minLength={8}
+                  minLength={authMode === 'login' ? 1 : 8}
                   autoComplete={authMode === 'login' ? 'current-password' : 'new-password'}
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] bg-[#FAF9F6] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border border-zinc-200 focus:border-[#14532D] bg-[#FAFAF8] focus:bg-white text-sm text-zinc-900 focus:outline-none transition-colors"
                 />
               </div>
-              {authMode === 'register' && (
+              {authMode !== 'login' && (
                 <p className="mt-1 text-[11px] text-zinc-500">
                   {lang === 'bn'
                     ? 'কমপক্ষে ৮ অক্ষরের শক্তিশালী পাসওয়ার্ড ব্যবহার করুন।'
@@ -708,8 +755,8 @@ export function CustomerDashboardView({
               )}
             </div>
 
-            {authMode === 'register' && otpRequired && (
-              <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-zinc-200 space-y-2.5">
+            {((authMode === 'register' && otpRequired) || authMode === 'reset') && (
+              <div className="p-3.5 rounded-xl bg-[#FAFAF8] border border-zinc-200 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <label
                     htmlFor="cust-auth-otp"
@@ -720,8 +767,10 @@ export function CustomerDashboardView({
                   <button
                     type="button"
                     disabled={otpBusy}
-                    onClick={() => void handleRequestOtp()}
-                    className="text-xs font-semibold text-[#1C2E3F] hover:underline cursor-pointer disabled:opacity-50"
+                    onClick={() =>
+                      void handleRequestOtp(authMode === 'reset' ? 'PASSWORD_RESET' : 'CUSTOMER_CLAIM')
+                    }
+                    className="text-xs font-semibold text-[#14532D] hover:underline cursor-pointer disabled:opacity-50"
                   >
                     {otpBusy
                       ? lang === 'bn'
@@ -737,11 +786,12 @@ export function CustomerDashboardView({
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
+                  required={authMode === 'reset'}
                   maxLength={6}
                   value={authOtpCode}
                   onChange={(e) => setAuthOtpCode(e.target.value)}
                   placeholder="123456"
-                  className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] bg-white text-sm font-mono-tabular tracking-[0.25em] text-zinc-900 focus:outline-none transition-colors"
+                  className="w-full h-11 px-3.5 rounded-xl border border-zinc-200 focus:border-[#14532D] bg-white text-sm font-mono-tabular tracking-[0.25em] text-zinc-900 focus:outline-none transition-colors"
                 />
               </div>
             )}
@@ -749,7 +799,7 @@ export function CustomerDashboardView({
             <button
               type="submit"
               disabled={authBusy}
-              className="w-full h-11 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full h-11 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
             >
               {authBusy && <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />}
               <span>
@@ -757,18 +807,22 @@ export function CustomerDashboardView({
                   ? lang === 'bn'
                     ? 'লগইন করুন'
                     : 'Sign In'
-                  : otpRequired
+                  : authMode === 'reset'
                     ? lang === 'bn'
-                      ? 'যাচাই ও রেজিস্টার করুন'
-                      : 'Verify & Register'
-                    : lang === 'bn'
-                      ? 'রেজিস্টার করুন'
-                      : 'Register'}
+                      ? 'পাসওয়ার্ড আপডেট করুন'
+                      : 'Update Password'
+                    : otpRequired
+                      ? lang === 'bn'
+                        ? 'যাচাই ও রেজিস্টার করুন'
+                        : 'Verify & Register'
+                      : lang === 'bn'
+                        ? 'রেজিস্টার করুন'
+                        : 'Register'}
               </span>
             </button>
           </form>
 
-          <div className="text-center">
+          <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-center">
             <button
               type="button"
               onClick={() => {
@@ -778,7 +832,7 @@ export function CustomerDashboardView({
                 setAuthOtpCode('');
                 setOtpStatusMessage(null);
               }}
-              className="text-xs font-medium text-zinc-500 hover:text-[#1C2E3F] transition-colors cursor-pointer"
+              className="text-xs font-medium text-zinc-500 hover:text-[#14532D] transition-colors cursor-pointer"
             >
               {authMode === 'login'
                 ? lang === 'bn'
@@ -788,6 +842,21 @@ export function CustomerDashboardView({
                   ? 'লগইন এ ফিরে যান'
                   : 'Back to Sign In'}
             </button>
+            {authMode === 'login' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('reset');
+                  setAuthError(null);
+                  setOtpRequired(true);
+                  setAuthOtpCode('');
+                  setOtpStatusMessage(null);
+                }}
+                className="text-xs font-medium text-zinc-500 hover:text-[#B45309] transition-colors cursor-pointer"
+              >
+                {lang === 'bn' ? 'পাসওয়ার্ড ভুলে গেছেন?' : 'Forgot password?'}
+              </button>
+            )}
           </div>
         </div>
       </main>
@@ -886,7 +955,7 @@ export function CustomerDashboardView({
           <div className="flex items-center gap-4 min-w-0">
             <div
               aria-hidden="true"
-              className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl bg-[#1C2E3F] text-white font-editorial text-lg font-bold flex items-center justify-center shrink-0"
+              className="w-13 h-13 sm:w-14 sm:h-14 rounded-2xl bg-[#14532D] text-white font-editorial text-lg font-bold flex items-center justify-center shrink-0"
             >
               {initials}
             </div>
@@ -895,7 +964,7 @@ export function CustomerDashboardView({
                 <h1 className="font-editorial text-xl sm:text-2xl font-bold tracking-tight text-zinc-900 truncate">
                   {lang === 'bn' ? `স্বাগতম, ${customer.name}` : `Welcome back, ${customer.name}`}
                 </h1>
-                <span className="text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F5F4F0] border border-zinc-200 text-[#1C2E3F]">
+                <span className="text-[11px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded bg-[#F3F2EE] border border-zinc-200 text-[#14532D]">
                   {customer.status === 'VIP'
                     ? lang === 'bn'
                       ? 'ভিআইপি মেম্বার'
@@ -910,7 +979,7 @@ export function CustomerDashboardView({
                 <button
                   type="button"
                   onClick={() => void handleCopyCustomerId()}
-                  className="inline-flex items-center gap-1.5 font-mono-tabular font-semibold text-zinc-800 hover:text-[#B45324] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 font-mono-tabular font-semibold text-zinc-800 hover:text-[#B45309] cursor-pointer"
                 >
                   <span>
                     {lang === 'bn' ? 'কাস্টমার আইডি:' : 'Customer ID:'} {customerIdCode}
@@ -935,7 +1004,7 @@ export function CustomerDashboardView({
             <button
               type="button"
               onClick={() => onNavigate({ kind: 'home' })}
-              className="h-10 px-4 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              className="h-10 px-4 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
             >
               <ShoppingBag className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{lang === 'bn' ? 'শপিং করুন' : 'Shop Now'}</span>
@@ -965,7 +1034,7 @@ export function CustomerDashboardView({
             <p className="text-[11px] font-medium text-zinc-500">
               {lang === 'bn' ? 'চলমান ডেলিভারি' : 'Active Shipments'}
             </p>
-            <p className="text-xl sm:text-2xl font-bold font-mono-tabular text-[#1C2E3F]">
+            <p className="text-xl sm:text-2xl font-bold font-mono-tabular text-[#14532D]">
               {formatNumber(stats.activeOrders, lang)}
             </p>
           </div>
@@ -1006,7 +1075,7 @@ export function CustomerDashboardView({
                 onClick={() => setActiveTab(tab.id)}
                 className={`h-11 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#1C2E3F] text-white'
+                    ? 'bg-[#14532D] text-white'
                     : 'bg-white border border-zinc-200 text-zinc-700'
                 }`}
               >
@@ -1045,8 +1114,8 @@ export function CustomerDashboardView({
                   onClick={() => setActiveTab(tab.id)}
                   className={`w-full h-11 px-3.5 rounded-xl text-xs font-semibold flex items-center justify-between transition-colors cursor-pointer ${
                     active
-                      ? 'bg-[#1C2E3F] text-white'
-                      : 'text-zinc-700 hover:bg-[#F5F4F0]'
+                      ? 'bg-[#14532D] text-white'
+                      : 'text-zinc-700 hover:bg-[#F3F2EE]'
                   }`}
                 >
                   <span className="inline-flex items-center gap-2.5">
@@ -1080,7 +1149,7 @@ export function CustomerDashboardView({
                 <section className="bg-white border border-zinc-200/90 rounded-2xl p-5 sm:p-6 space-y-5">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
-                      <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B45324]">
+                      <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B45309]">
                         {lang === 'bn' ? 'সর্বশেষ অর্ডার আপডেট' : 'Latest Order Status'}
                       </p>
                       <h2 className="text-base sm:text-lg font-bold text-zinc-900 font-mono-tabular mt-0.5">
@@ -1106,7 +1175,7 @@ export function CustomerDashboardView({
                           setActiveTab('orders');
                           setExpandedOrderId(activeSpotlightOrder.id);
                         }}
-                        className="h-9 px-3.5 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                        className="h-9 px-3.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <span>{lang === 'bn' ? 'বিস্তারিত' : 'Order Details'}</span>
                         <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1125,7 +1194,7 @@ export function CustomerDashboardView({
                             <li key={stepLabel} className="space-y-1.5">
                               <div
                                 className={`h-1.5 rounded-full transition-colors ${
-                                  completed ? 'bg-[#1C2E3F]' : 'bg-zinc-200'
+                                  completed ? 'bg-[#14532D]' : 'bg-zinc-200'
                                 }`}
                               />
                               <p
@@ -1144,9 +1213,9 @@ export function CustomerDashboardView({
 
                   {/* Courier Info Row */}
                   {activeSpotlightOrder.dispatch && (
-                    <div className="p-3.5 rounded-xl bg-[#FAF9F6] border border-zinc-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="p-3.5 rounded-xl bg-[#FAFAF8] border border-zinc-200/80 flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="inline-flex items-center gap-2 font-medium text-zinc-800">
-                        <Truck className="w-4 h-4 text-[#1C2E3F]" aria-hidden="true" />
+                        <Truck className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
                         <span>{activeSpotlightOrder.dispatch.courierName}</span>
                       </span>
                       <span className="font-mono-tabular text-zinc-600">
@@ -1170,7 +1239,7 @@ export function CustomerDashboardView({
                   <button
                     type="button"
                     onClick={() => onNavigate({ kind: 'home' })}
-                    className="h-10 px-5 rounded-xl bg-[#1C2E3F] text-white text-xs font-semibold cursor-pointer"
+                    className="h-10 px-5 rounded-xl bg-[#14532D] text-white text-xs font-semibold cursor-pointer"
                   >
                     {lang === 'bn' ? 'পণ্য দেখুন' : 'Explore Storefront'}
                   </button>
@@ -1182,7 +1251,7 @@ export function CustomerDashboardView({
                 <section className="bg-white border border-zinc-200/90 rounded-2xl p-5 sm:p-6 space-y-4">
                   <div className="flex items-center justify-between">
                     <h2 className="text-sm font-bold text-zinc-900 inline-flex items-center gap-2">
-                      <Sparkles className="w-4 h-4 text-[#B45324]" aria-hidden="true" />
+                      <Sparkles className="w-4 h-4 text-[#B45309]" aria-hidden="true" />
                       <span>
                         {lang === 'bn' ? 'সদস্যদের জন্য চালু অফার ও কুপন' : 'Active Member Offers'}
                       </span>
@@ -1190,7 +1259,7 @@ export function CustomerDashboardView({
                     <button
                       type="button"
                       onClick={() => onNavigate({ kind: 'offers' })}
-                      className="text-xs font-semibold text-[#1C2E3F] hover:underline cursor-pointer"
+                      className="text-xs font-semibold text-[#14532D] hover:underline cursor-pointer"
                     >
                       {lang === 'bn' ? 'সব দেখুন' : 'See all'}
                     </button>
@@ -1199,10 +1268,10 @@ export function CustomerDashboardView({
                     {availableOffers.slice(0, 4).map((offer) => (
                       <div
                         key={offer.id}
-                        className="p-4 rounded-xl bg-[#FAF9F6] border border-zinc-200/80 flex items-center justify-between gap-3"
+                        className="p-4 rounded-xl bg-[#FAFAF8] border border-zinc-200/80 flex items-center justify-between gap-3"
                       >
                         <div className="min-w-0">
-                          <p className="font-mono-tabular text-xs font-bold text-[#B45324]">
+                          <p className="font-mono-tabular text-xs font-bold text-[#B45309]">
                             {offer.code}
                           </p>
                           <p className="text-xs font-semibold text-zinc-900 truncate mt-0.5">
@@ -1260,7 +1329,7 @@ export function CustomerDashboardView({
                       onClick={() => setOrderFilter(f.id)}
                       className={`h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer transition-colors ${
                         orderFilter === f.id
-                          ? 'bg-[#1C2E3F] text-white'
+                          ? 'bg-[#14532D] text-white'
                           : 'text-zinc-600 hover:text-zinc-900'
                       }`}
                     >
@@ -1350,7 +1419,7 @@ export function CustomerDashboardView({
                         </div>
 
                         {isExpanded && (
-                          <div className="border-t border-zinc-100 px-4 sm:px-5 py-4 space-y-4 bg-[#FAF9F6]/60">
+                          <div className="border-t border-zinc-100 px-4 sm:px-5 py-4 space-y-4 bg-[#FAFAF8]/60">
                             {/* Line Items */}
                             <div className="divide-y divide-zinc-200/60 bg-white rounded-xl border border-zinc-200/70 px-4">
                               {allItems.map((it, idx) => (
@@ -1402,7 +1471,7 @@ export function CustomerDashboardView({
                                 <button
                                   type="button"
                                   onClick={() => setActiveInvoice(ord.invoice)}
-                                  className="h-9 px-3 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                                  className="h-9 px-3 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                                 >
                                   <FileText className="w-3.5 h-3.5" aria-hidden="true" />
                                   <span>{lang === 'bn' ? 'A4 ইনভয়েস' : 'Invoice'}</span>
@@ -1449,7 +1518,7 @@ export function CustomerDashboardView({
                                       ? 'যেমন: ভুল সাইজ বা ড্যামেজড প্রোডাক্ট...'
                                       : 'e.g. Damaged packaging or wrong item received...'
                                   }
-                                  className="w-full p-2.5 rounded-lg border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                                  className="w-full p-2.5 rounded-lg border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                                 />
                                 <div className="flex justify-end gap-2">
                                   <button
@@ -1465,7 +1534,7 @@ export function CustomerDashboardView({
                                     onClick={() =>
                                       void handleSubmitReturn(ord.orderNumber, physicalSub.id)
                                     }
-                                    className="h-8 px-3.5 rounded-lg bg-[#1C2E3F] text-white font-semibold cursor-pointer disabled:opacity-50"
+                                    className="h-8 px-3.5 rounded-lg bg-[#14532D] text-white font-semibold cursor-pointer disabled:opacity-50"
                                   >
                                     {returnBusy
                                       ? lang === 'bn'
@@ -1559,7 +1628,7 @@ export function CustomerDashboardView({
                           <button
                             type="button"
                             onClick={() => setActiveInvoice(inv)}
-                            className="h-9 px-3.5 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                            className="h-9 px-3.5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
                           >
                             <FileText className="w-3.5 h-3.5" aria-hidden="true" />
                             <span>{lang === 'bn' ? 'ইনভয়েস দেখুন' : 'View / Print'}</span>
@@ -1600,7 +1669,7 @@ export function CustomerDashboardView({
                   <button
                     type="button"
                     onClick={() => onNavigate({ kind: 'product-type', productType: 'digital' })}
-                    className="h-9 px-4 rounded-xl bg-[#1C2E3F] text-white text-xs font-semibold cursor-pointer"
+                    className="h-9 px-4 rounded-xl bg-[#14532D] text-white text-xs font-semibold cursor-pointer"
                   >
                     {lang === 'bn' ? 'ডিজিটাল কালেকশন দেখুন' : 'Browse Digital Products'}
                   </button>
@@ -1631,7 +1700,7 @@ export function CustomerDashboardView({
                           onClick={() =>
                             void handleDownloadDigital(dl.orderNumber, dl.itemId, dl.fileName)
                           }
-                          className="h-9 px-4 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 shrink-0"
+                          className="h-9 px-4 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-45 shrink-0"
                         >
                           {busy ? (
                             <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
@@ -1689,7 +1758,7 @@ export function CustomerDashboardView({
                   </button>
                 </div>
 
-                <div className="p-4 rounded-xl bg-[#FAF9F6] border border-zinc-200/70 text-xs space-y-1">
+                <div className="p-4 rounded-xl bg-[#FAFAF8] border border-zinc-200/70 text-xs space-y-1">
                   <p className="font-semibold text-zinc-900">{customer.name}</p>
                   <p className="text-zinc-600">
                     {customer.address || (lang === 'bn' ? 'ঠিকানা যুক্ত করা হয়নি' : 'No address saved yet')}
@@ -1713,7 +1782,7 @@ export function CustomerDashboardView({
                       <button
                         type="submit"
                         disabled={profileBusy}
-                        className="h-10 px-5 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
+                        className="h-10 px-5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold cursor-pointer disabled:opacity-50"
                       >
                         {profileBusy
                           ? lang === 'bn'
@@ -1758,7 +1827,7 @@ export function CustomerDashboardView({
                               className="w-16 h-16 rounded-lg object-cover border border-zinc-100 shrink-0"
                             />
                           ) : (
-                            <span className="w-16 h-16 rounded-lg bg-[#F5F4F0] border border-zinc-200 flex items-center justify-center text-zinc-400 shrink-0">
+                            <span className="w-16 h-16 rounded-lg bg-[#F3F2EE] border border-zinc-200 flex items-center justify-center text-zinc-400 shrink-0">
                               <Package className="w-5 h-5" aria-hidden="true" />
                             </span>
                           )}
@@ -1770,7 +1839,7 @@ export function CustomerDashboardView({
                             >
                               {lang === 'bn' ? prod.titleBn : prod.titleEn}
                             </button>
-                            <p className="text-xs font-mono-tabular font-bold text-[#1C2E3F]">
+                            <p className="text-xs font-mono-tabular font-bold text-[#14532D]">
                               {formatCurrencyBdt(defaultVar?.priceBdt ?? 0, lang)}
                             </p>
                             <div className="flex items-center gap-2 pt-0.5">
@@ -1785,7 +1854,7 @@ export function CustomerDashboardView({
                                         : 'Added to shopping bag.'
                                     );
                                   }}
-                                  className="h-7 px-2.5 rounded-lg bg-[#1C2E3F] text-white text-[11px] font-semibold cursor-pointer"
+                                  className="h-7 px-2.5 rounded-lg bg-[#14532D] text-white text-[11px] font-semibold cursor-pointer"
                                 >
                                   {lang === 'bn' ? 'ব্যাগে যোগ করুন' : 'Add to Bag'}
                                 </button>
@@ -1849,7 +1918,7 @@ export function CustomerDashboardView({
                       required
                       value={profileName}
                       onChange={(e) => setProfileName(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
 
@@ -1862,7 +1931,7 @@ export function CustomerDashboardView({
                       type="email"
                       value={profileEmail}
                       onChange={(e) => setProfileEmail(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
 
@@ -1874,7 +1943,7 @@ export function CustomerDashboardView({
                       id="prof-div"
                       value={profileDivision}
                       onChange={(e) => setProfileDivision(e.target.value as BangladeshDivision)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 bg-white focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 bg-white focus:border-[#14532D] focus:outline-none"
                     >
                       {DIVISIONS.map((d) => (
                         <option key={d} value={d}>
@@ -1893,14 +1962,14 @@ export function CustomerDashboardView({
                       rows={2}
                       value={profileAddress}
                       onChange={(e) => setProfileAddress(e.target.value)}
-                      className="w-full p-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full p-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
 
                   <button
                     type="submit"
                     disabled={profileBusy}
-                    className="h-10 px-5 rounded-xl bg-[#1C2E3F] hover:bg-[#142230] text-white font-semibold cursor-pointer disabled:opacity-50"
+                    className="h-10 px-5 rounded-xl bg-[#14532D] hover:bg-[#0F3F22] text-white font-semibold cursor-pointer disabled:opacity-50"
                   >
                     {profileBusy
                       ? lang === 'bn'
@@ -1937,7 +2006,7 @@ export function CustomerDashboardView({
                       required
                       value={currentPassword}
                       onChange={(e) => setCurrentPassword(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1951,7 +2020,7 @@ export function CustomerDashboardView({
                       minLength={8}
                       value={newPassword}
                       onChange={(e) => setNewPassword(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
                   <div>
@@ -1965,7 +2034,7 @@ export function CustomerDashboardView({
                       minLength={8}
                       value={confirmPassword}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#1C2E3F] focus:outline-none"
+                      className="w-full h-10 px-3 rounded-xl border border-zinc-200 focus:border-[#14532D] focus:outline-none"
                     />
                   </div>
                   <button

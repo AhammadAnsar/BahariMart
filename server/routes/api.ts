@@ -43,6 +43,12 @@ import { sanitizeBdAddressSelection } from '../../src/shared/customerAutofill';
 import { generateVendorOrderNumber } from '../../src/shared/orderIdFormat';
 import { slugifyTag } from '../../src/shared/router';
 import {
+  autocompleteCatalog,
+  computeDeliveryEstimateForDivision,
+  queryCatalogProducts,
+  type CatalogSortKey,
+} from '../../src/shared/catalogDiscovery';
+import {
   createAuthGuards,
   extractBearerToken,
   hashPasswordScryptAsync,
@@ -64,6 +70,7 @@ import {
   encryptSecret,
   generateSecureId,
   generateSecureLicenseKeyCode,
+  hashOtpChallengeCode,
   sha256Hex,
   signScopedCapabilityToken,
   timingSafeStringEqual,
@@ -78,6 +85,14 @@ import {
   trackRateLimiter,
   verifyTurnstileChallenge,
 } from '../security/rateLimiters';
+import { OutboxWorkerService } from '../services/outboxWorkerService';
+import { reconcileCodRemittance } from '../services/codRemittanceService';
+import {
+  assertSellerEligibleForPayout,
+  reviewSellerKycProfile,
+  sanitizeSellerKycForResponse,
+  submitSellerKycProfile,
+} from '../services/sellerKycService';
 import type { CommerceStore } from '../db/store';
 import type { LocalDiskStorageProvider } from '../providers/defaults';
 import type {
@@ -101,6 +116,13 @@ import { registerStudioAndContentRoutes } from './studioAndContentRoutes';
 import { registerMarketingAndSeoRoutes } from './marketingAndSeoRoutes';
 import { registerSystemAndAccessRoutes } from './systemAndAccessRoutes';
 import { registerFraudAndCheckoutRoutes } from './fraudAndCheckoutRoutes';
+import { registerPimRoutes } from './pimRoutes';
+import { PimRepository } from '../db/pimRepository';
+import {
+  calculatePromotionsForCart,
+  computeBundleAvailabilityAndPricing,
+  type PromotionEvaluationLine,
+} from '../../src/shared/merchandisingEngine';
 import {
   evaluatePhoneRisk,
   markIncompleteCheckoutsConverted,
@@ -128,10 +150,217 @@ const SELLER_ALLOWED_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   CANCELLED: [],
 };
 
+export function resolveConfiguredEnvAdminPasscode(
+  rawInput: string | undefined = process.env.ADMIN_PASSCODE
+): { raw: string; unquoted: string } | null {
+  const raw = rawInput?.trim();
+  if (!raw) return null;
+  const unquoted = raw.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted) return null;
+  if (
+    /^(0|false|off|none|null|undefined|my_admin_passcode|your_admin_passcode|change_me|placeholder)$/i.test(
+      unquoted
+    )
+  ) {
+    return null;
+  }
+  return { raw, unquoted };
+}
+
 export function createApiRouter(deps: ApiDependencies): Router {
   const router = Router();
   const { store, storage, cache, search, queue, payment, logistics, notifications } = deps;
   const { requireRole, requirePermission, requireSuperAdmin } = createAuthGuards(store);
+  const pim = new PimRepository(store.sql);
+
+  const parsePimAttributeFilters = (
+    query: Request['query']
+  ): Record<string, string[]> | undefined => {
+    const filters: Record<string, string[]> = {};
+    if (typeof query.attrs === 'string' && query.attrs.trim()) {
+      try {
+        const parsed = JSON.parse(query.attrs);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+            const cleanKey = k.trim().toLowerCase();
+            if (!cleanKey) continue;
+            const vals = Array.isArray(v)
+              ? v.map((x) => String(x).trim()).filter(Boolean)
+              : typeof v === 'string'
+                ? v.split(',').map((x) => x.trim()).filter(Boolean)
+                : [];
+            if (vals.length > 0) filters[cleanKey] = vals;
+          }
+        }
+      } catch {
+        // Ignore malformed JSON attrs param
+      }
+    }
+    for (const [k, rawVal] of Object.entries(query)) {
+      if (!k.startsWith('attr_')) continue;
+      const attrKey = k.slice(5).trim().toLowerCase();
+      if (!attrKey || typeof rawVal !== 'string') continue;
+      const vals = rawVal
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (vals.length > 0) {
+        filters[attrKey] = Array.from(new Set([...(filters[attrKey] || []), ...vals]));
+      }
+    }
+    return Object.keys(filters).length > 0 ? filters : undefined;
+  };
+
+  const evaluatePimCheckoutSupport = (params: {
+    db: ReturnType<CommerceStore['snapshot']>;
+    items: CartItemInput[];
+    division: string;
+    promoCode?: string;
+    paymentMethod?: string;
+    customerPhone?: string | null;
+  }) => {
+    const { db, items, division, promoCode, paymentMethod, customerPhone } = params;
+    const sellerOffers = pim.listSellerOffers();
+    const offerMap = new Map(sellerOffers.map((o) => [o.id, o]));
+    const productMap = new Map(db.products.map((p) => [p.id, p]));
+
+    // 1. Validate bundle component availability & compute component reservation plan
+    const bundleComponentReservations: Array<{
+      bundleProductId: string;
+      productId: string;
+      variantId: string;
+      quantity: number;
+    }> = [];
+    for (const item of items) {
+      const qty = Math.floor(Number(item.quantity));
+      if (!Number.isFinite(qty) || qty <= 0) continue;
+      const bundle = pim.getBundleByProductId(item.productId);
+      if (bundle) {
+        const avail = computeBundleAvailabilityAndPricing({
+          bundle,
+          products: db.products,
+          sellers: db.sellers,
+        });
+        if (!avail.available || avail.virtualStock < qty) {
+          throw new Error(
+            `Bundle "${bundle.titleEn}" does not have sufficient component stock (available: ${avail.virtualStock}).`
+          );
+        }
+        for (const comp of avail.resolvedComponents) {
+          bundleComponentReservations.push({
+            bundleProductId: bundle.bundleProductId,
+            productId: comp.productId,
+            variantId: comp.variantId,
+            quantity: comp.quantity * qty,
+          });
+        }
+      }
+    }
+
+    // 2. Evaluate centralized PIM promotion_rules (exact same engine as Admin Eligibility Simulator)
+    const promotionRules = pim.listPromotionRules();
+    let externalPromoOverride:
+      | {
+          discountBdt: number;
+          shippingDiscountBdt?: number;
+          codeApplied: string | null;
+          eligibleProductIds?: string[];
+        }
+      | undefined;
+    let appliedPromotionRules: ReturnType<typeof calculatePromotionsForCart>['appliedPromotions'] = [];
+
+    if (promotionRules.length > 0) {
+      const allPavs = pim.listProductAttributeValues();
+      const allCollections = pim.listCollections();
+      const evalLines: PromotionEvaluationLine[] = [];
+      let subtotalPoisha = 0;
+
+      for (const item of items) {
+        const prod = productMap.get(item.productId);
+        const variant = prod?.variants.find((v) => v.id === item.variantId);
+        if (!prod || !variant) continue;
+        const qty = Math.max(1, Math.floor(Number(item.quantity) || 1));
+        const offer = item.sellerOfferId ? offerMap.get(item.sellerOfferId) : undefined;
+        const unitPricePoisha = offer ? offer.pricePoisha : bdtToPoisha(variant.priceBdt);
+        const lineTotalPoisha = unitPricePoisha * qty;
+        subtotalPoisha += lineTotalPoisha;
+
+        const attrTokens = allPavs
+          .filter(
+            (v) =>
+              v.productId === prod.id &&
+              (v.variantId === null || v.variantId === variant.id)
+          )
+          .map((v) => `${v.attributeId}:${v.normalizedValue || v.rawValue}`);
+        const collectionIds = allCollections
+          .filter((c) => c.manualProductIds.includes(prod.id))
+          .map((c) => c.id);
+
+        evalLines.push({
+          productId: prod.id,
+          variantId: variant.id,
+          sellerId: offer ? offer.sellerId : prod.sellerId,
+          categorySlug: prod.categorySlug,
+          brandId: prod.brandId ?? null,
+          tagIds: prod.tagIds ?? [],
+          collectionIds,
+          attributeTokens: attrTokens,
+          quantity: qty,
+          unitPricePoisha,
+          lineTotalPoisha,
+        });
+      }
+
+      const cleanPhone = (customerPhone || '').trim();
+      const customerUsageByPromoId = cleanPhone
+        ? pim.getCustomerPromotionUsageCounts(cleanPhone)
+        : {};
+      const customerOrderCount = cleanPhone
+        ? db.orders.filter(
+            (o) =>
+              o.phone === cleanPhone &&
+              o.paymentStatus !== 'FAILED' &&
+              o.paymentStatus !== 'REFUNDED'
+          ).length
+        : 0;
+
+      const deliveryEst = computeDeliveryEstimateForDivision(
+        division || 'Dhaka Metro',
+        db.shippingZones
+      );
+      const promoSummary = calculatePromotionsForCart(promotionRules, {
+        lines: evalLines,
+        subtotalPoisha,
+        deliveryFeePoisha: bdtToPoisha(deliveryEst.feeBdt),
+        deliveryZone: division || 'Dhaka Metro',
+        paymentMethod: paymentMethod || 'COD',
+        couponCode: promoCode?.trim() || null,
+        customerPhone: cleanPhone || null,
+        customerOrderCount,
+        customerUsageByPromoId,
+      });
+
+      if (promoSummary.appliedPromotions.length > 0) {
+        appliedPromotionRules = promoSummary.appliedPromotions;
+        const primaryCode =
+          promoSummary.appliedPromotions.find((p) => p.code)?.code ||
+          promoSummary.appliedPromotions[0]?.slug.toUpperCase() ||
+          null;
+        externalPromoOverride = {
+          discountBdt: promoSummary.totalDiscountBdt,
+          shippingDiscountBdt: promoSummary.totalShippingDiscountBdt,
+          codeApplied: primaryCode,
+        };
+      }
+    }
+
+    return {
+      sellerOffers,
+      bundleComponentReservations,
+      externalPromoOverride,
+      appliedPromotionRules,
+    };
+  };
 
   const getSessionTtlSeconds = () => {
     const hours = Number(store.snapshot().systemSettings?.security?.sessionTtlHours ?? 12);
@@ -357,18 +586,55 @@ export function createApiRouter(deps: ApiDependencies): Router {
       req.query.productType === 'physical'
         ? req.query.productType
         : 'all';
+    const brandId = typeof req.query.brandId === 'string' ? req.query.brandId : 'all';
+    const brandSlug = typeof req.query.brandSlug === 'string' ? req.query.brandSlug : undefined;
     const sellerId = typeof req.query.sellerId === 'string' ? req.query.sellerId : 'all';
-    const sort =
+    const sellerSlug = typeof req.query.sellerSlug === 'string' ? req.query.sellerSlug : undefined;
+    const authorSlug = typeof req.query.authorSlug === 'string' ? req.query.authorSlug : undefined;
+    const publisherSlug =
+      typeof req.query.publisherSlug === 'string' ? req.query.publisherSlug : undefined;
+    const tagSlug = typeof req.query.tagSlug === 'string' ? req.query.tagSlug : undefined;
+    const topicSlug = typeof req.query.topicSlug === 'string' ? req.query.topicSlug : undefined;
+    const eventSlug = typeof req.query.eventSlug === 'string' ? req.query.eventSlug : undefined;
+    const rawAttr =
+      typeof req.query.attributeIds === 'string' ? req.query.attributeIds.trim() : '';
+    const attributeIds = rawAttr
+      ? rawAttr
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+    const attributeFilters = parsePimAttributeFilters(req.query);
+    const minPrice =
+      typeof req.query.minPrice === 'string' && req.query.minPrice.trim() !== ''
+        ? Number(req.query.minPrice)
+        : undefined;
+    const maxPrice =
+      typeof req.query.maxPrice === 'string' && req.query.maxPrice.trim() !== ''
+        ? Number(req.query.maxPrice)
+        : undefined;
+    const minRating =
+      typeof req.query.minRating === 'string' && req.query.minRating.trim() !== ''
+        ? Number(req.query.minRating)
+        : undefined;
+    const minDiscountPct =
+      typeof req.query.minDiscountPct === 'string' && req.query.minDiscountPct.trim() !== ''
+        ? Number(req.query.minDiscountPct)
+        : undefined;
+    const sort: CatalogSortKey =
       req.query.sort === 'price_asc' ||
       req.query.sort === 'price_desc' ||
-      req.query.sort === 'newest'
+      req.query.sort === 'newest' ||
+      req.query.sort === 'rating'
         ? req.query.sort
         : 'featured';
     const inStock = req.query.inStock === 'true';
+    const includeFacets = req.query.includeFacets === 'true';
     const page = Number(req.query.page || 1);
     const limit = Math.min(200, Math.max(1, Number(req.query.limit || 48)));
 
-    const cacheKey = `catalog:list:${q}:${category}:${productTypeFilter}:${sellerId}:${sort}:${inStock}:${page}:${limit}`;
+    const attrFilterKey = attributeFilters ? JSON.stringify(attributeFilters) : '';
+    const cacheKey = `catalog:list:${q}:${category}:${productTypeFilter}:${brandId}:${brandSlug || ''}:${sellerId}:${sellerSlug || ''}:${authorSlug || ''}:${publisherSlug || ''}:${tagSlug || ''}:${topicSlug || ''}:${eventSlug || ''}:${rawAttr}:${attrFilterKey}:${minPrice ?? ''}:${maxPrice ?? ''}:${minRating ?? ''}:${minDiscountPct ?? ''}:${sort}:${inStock}:${includeFacets}:${page}:${limit}`;
     const cached = cache.get(cacheKey);
     if (cached) {
       res.json(cached);
@@ -376,24 +642,103 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     const db = store.snapshot();
-    const eligibleProducts = db.products.filter((p) => {
-      if (!isProductPublishable(p, db.sellers)) return false;
-      if (productTypeFilter !== 'all' && getProductType(p) !== productTypeFilter) return false;
-      return true;
-    });
-
-    const result = search.searchProducts(eligibleProducts, {
-      query: q,
-      categorySlug: category,
-      sellerId,
-      inStockOnly: inStock,
-      sort,
-      page: Number.isFinite(page) ? page : 1,
-      limit: Number.isFinite(limit) ? limit : 24,
-    });
+    const result = queryCatalogProducts(
+      {
+        products: db.products,
+        sellers: db.sellers,
+        categories: db.categories,
+        brands: db.brands,
+        attributes: db.attributes,
+        reviews: db.reviews,
+        tags: db.tags,
+        topics: db.topics,
+        events: db.events,
+        pimAttributeDefinitions: pim.listAttributeDefinitions(),
+        pimAttributeValues: pim.listAttributeValues(),
+        pimProductAttrValues: pim.listProductAttributeValues(),
+        pimSellerOffers: pim.listSellerOffers(),
+      },
+      {
+        q,
+        category,
+        productType: productTypeFilter,
+        brandId,
+        brandSlug,
+        sellerId,
+        sellerSlug,
+        authorSlug,
+        publisherSlug,
+        tagSlug,
+        topicSlug,
+        eventSlug,
+        attributeIds,
+        attributeFilters,
+        minPrice,
+        maxPrice,
+        minRating,
+        minDiscountPct,
+        inStockOnly: inStock,
+        sort,
+        page: Number.isFinite(page) ? page : 1,
+        limit: Number.isFinite(limit) ? limit : 24,
+        includeFacets,
+      }
+    );
 
     cache.set(cacheKey, result, 30);
     res.json(result);
+  });
+
+  router.get('/catalog/autocomplete', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=20');
+    const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const limit = Math.min(12, Math.max(1, Number(req.query.limit || 6)));
+    if (!q) {
+      res.json({ query: '', products: [], categories: [], brands: [], authors: [], sellers: [] });
+      return;
+    }
+    const cacheKey = `catalog:ac:${q.toLowerCase()}:${limit}`;
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      res.json(cached);
+      return;
+    }
+    const db = store.snapshot();
+    const payload = autocompleteCatalog(
+      {
+        products: db.products,
+        sellers: db.sellers,
+        categories: db.categories,
+        brands: db.brands,
+        attributes: db.attributes,
+        reviews: db.reviews,
+      },
+      q,
+      Number.isFinite(limit) ? limit : 6
+    );
+    cache.set(cacheKey, payload, 20);
+    res.json(payload);
+  });
+
+  router.get('/catalog/delivery-estimate', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=60');
+    const division =
+      typeof req.query.division === 'string' && req.query.division.trim()
+        ? req.query.division.trim()
+        : 'Dhaka Metro';
+    const subtotalBdt =
+      typeof req.query.subtotalBdt === 'string' && req.query.subtotalBdt.trim() !== ''
+        ? Math.max(0, Number(req.query.subtotalBdt) || 0)
+        : 0;
+    const isDigitalOnly = req.query.digitalOnly === 'true';
+    const db = store.snapshot();
+    const estimate = computeDeliveryEstimateForDivision(
+      division,
+      db.shippingZones,
+      subtotalBdt,
+      isDigitalOnly
+    );
+    res.json(estimate);
   });
 
   // D01: Hydrate arbitrary cart SKU IDs beyond initial storefront catalog page
@@ -456,11 +801,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const db = store.snapshot();
     const map = new Map<
       string,
-      { slug: string; nameEn: string; nameBn: string; count: number; parentId: string | null }
+      { id: string; slug: string; nameEn: string; nameBn: string; count: number; parentId: string | null }
     >();
 
     for (const cat of db.categories) {
       map.set(cat.slug, {
+        id: cat.id,
         slug: cat.slug,
         nameEn: cat.nameEn,
         nameBn: cat.nameBn,
@@ -476,12 +822,22 @@ export function createApiRouter(deps: ApiDependencies): Router {
         existing.count += 1;
       } else {
         map.set(product.categorySlug, {
+          id: product.categorySlug,
           slug: product.categorySlug,
           nameEn: product.categoryEn,
           nameBn: product.categoryBn,
           count: 1,
           parentId: null,
         });
+      }
+    }
+
+    // Roll up child counts so parent categories with populated children stay visible in mega menu
+    const byId = new Map(Array.from(map.values()).map((c) => [c.id, c]));
+    for (const cat of map.values()) {
+      if (cat.parentId && cat.count > 0) {
+        const parent = byId.get(cat.parentId);
+        if (parent) parent.count += cat.count;
       }
     }
 
@@ -506,10 +862,12 @@ export function createApiRouter(deps: ApiDependencies): Router {
   router.post('/checkout/quote', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     try {
-      const { items, division, promoCode } = req.body as {
+      const { items, division, promoCode, paymentMethod, phone } = req.body as {
         items: CartItemInput[];
         division: string;
         promoCode?: string;
+        paymentMethod?: string;
+        phone?: string;
       };
       if (!Array.isArray(items) || items.length === 0) {
         res.status(400).json({ error: 'Cart must contain at least one item' });
@@ -519,6 +877,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const enabledPaymentMethods = db.paymentGateways
         .filter((g) => g.enabled && isPaymentGatewayConfigured(g.id))
         .map((g) => g.id);
+      const pimSupport = evaluatePimCheckoutSupport({
+        db,
+        items,
+        division: division || 'Dhaka Metro',
+        promoCode,
+        paymentMethod,
+        customerPhone: phone || null,
+      });
       const quote = splitCartIntoVendorOrders(
         items,
         db.products,
@@ -530,9 +896,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
           shippingZones: db.shippingZones,
           taxRules: db.taxRules,
           enabledPaymentMethods,
+          sellerOffers: pimSupport.sellerOffers,
+          externalPromoOverride: pimSupport.externalPromoOverride,
         }
       );
-      res.json(quote);
+      res.json({
+        ...quote,
+        appliedPromotionRules: pimSupport.appliedPromotionRules,
+      });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to compute quote' });
     }
@@ -554,7 +925,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
 
     const nowIso = new Date().toISOString();
     try {
-      const outcome = store.mutate((draft) => {
+      const outcome = store.mutateWithSqlHook((draft) => {
         const order = draft.orders.find((o) => o.orderNumber === orderNumber);
         if (!order) throw new Error('Order not found');
 
@@ -741,6 +1112,40 @@ export function createApiRouter(deps: ApiDependencies): Router {
           });
         }
 
+        return { alreadyPaid: false as const, order, env, isSandbox, existingIntent };
+      }, (outcome, draft) => {
+        if (outcome.alreadyPaid) return;
+        const { order, env, isSandbox, existingIntent } = outcome;
+        if (!isSandbox && Array.isArray(order.digitalDeliverables) && order.digitalDeliverables.length > 0) {
+          // Ensure normalized digital_entitlements rows exist and bind immutable asset version/sha256 on unlock
+          const subs = draft.subOrders.filter((s) => s.orderId === order.id);
+          for (const d of order.digitalDeliverables) {
+            const matchedSub = subs.find((s) =>
+              s.items.some((i) => i.productId === d.productId && i.variantId === d.variantId)
+            );
+            const asset = store.sql.getDigitalAsset(d.productId, d.variantId);
+            if (matchedSub) {
+              store.sql.upsertDigitalEntitlement({
+                id: `ent:${order.id}:${d.productId}:${d.variantId}`,
+                orderId: order.id,
+                orderNumber: order.orderNumber,
+                subOrderId: matchedSub.id,
+                orderItemId: d.itemId,
+                productId: d.productId,
+                variantId: d.variantId,
+                assetId: asset?.id ?? null,
+                assetVersion: asset?.version ?? null,
+                assetSha256: asset?.sha256 ?? null,
+                status: 'ACTIVE',
+                revokedReason: null,
+                revokedAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+          }
+          store.sql.unlockDigitalEntitlementsForOrder(order.id, nowIso);
+        }
         if (existingIntent) {
           store.sql.upsertPaymentIntent({
             ...existingIntent,
@@ -759,6 +1164,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
             environment: env,
             gatewayPaymentId: verification.verifiedTrxId!,
             amountBdt: order.totalPayableBdt,
+            amountPoisha: bdtToPoisha(order.totalPayableBdt),
+            merchantRef: order.orderNumber,
             currency: 'BDT',
             status: 'VERIFIED',
             verifiedTrxId: verification.verifiedTrxId!,
@@ -767,8 +1174,6 @@ export function createApiRouter(deps: ApiDependencies): Router {
             updatedAt: nowIso,
           });
         }
-
-        return { alreadyPaid: false as const, order, env };
       });
 
       if (!outcome.alreadyPaid) {
@@ -899,6 +1304,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const enabledMethods = preSnap.paymentGateways
         .filter((g) => g.enabled && isPaymentGatewayConfigured(g.id))
         .map((g) => g.id);
+      const previewPimSupport = evaluatePimCheckoutSupport({
+        db: preSnap,
+        items,
+        division: division || 'Dhaka Metro',
+        promoCode,
+        paymentMethod,
+        customerPhone: authenticatedCustomerPhone || phone || null,
+      });
       const previewQuote = splitCartIntoVendorOrders(
         items,
         preSnap.products,
@@ -910,6 +1323,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
           shippingZones: preSnap.shippingZones,
           taxRules: preSnap.taxRules,
           enabledPaymentMethods: enabledMethods,
+          sellerOffers: previewPimSupport.sellerOffers,
+          externalPromoOverride: previewPimSupport.externalPromoOverride,
         }
       );
 
@@ -943,6 +1358,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
           items: items.map((i) => ({
             productId: i.productId,
             variantId: i.variantId,
+            sellerOfferId: i.sellerOfferId || null,
             quantity: Math.floor(Number(i.quantity)),
           })),
           phone: check.normalizedPhone,
@@ -980,7 +1396,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
         }
       }
 
-      // Fraud & abuse check: reject blocked customers and excessive pending COD velocity
+      // Fraud & abuse check (C12): evaluate risk across all payment methods and enforce decisions server-side
       const existingCustomer = preSnap.customers.find(
         (c) => c.phone === check.normalizedPhone || c.customerCode === check.normalizedPhone
       );
@@ -988,17 +1404,19 @@ export function createApiRouter(deps: ApiDependencies): Router {
         res.status(403).json({ error: 'This customer account is restricted from placing orders.' });
         return;
       }
+
+      const riskReport = evaluatePhoneRisk({
+        phone: check.normalizedPhone,
+        subtotalBdt: previewQuote.totalPayableBdt,
+        orders: preSnap.orders,
+        subOrders: preSnap.subOrders,
+        courierDispatches: preSnap.courierDispatches,
+        blocklist: preSnap.fraudBlocklist,
+        trustedPhones: preSnap.fraudTrustedPhones,
+        rules: preSnap.fraudRules,
+      });
+
       if (paymentMethod === 'COD') {
-        const riskReport = evaluatePhoneRisk({
-          phone: check.normalizedPhone,
-          subtotalBdt: previewQuote.totalPayableBdt,
-          orders: preSnap.orders,
-          subOrders: preSnap.subOrders,
-          courierDispatches: preSnap.courierDispatches,
-          blocklist: preSnap.fraudBlocklist,
-          trustedPhones: preSnap.fraudTrustedPhones,
-          rules: preSnap.fraudRules,
-        });
         if (!riskReport.codAllowed) {
           res.status(400).json({
             error:
@@ -1017,6 +1435,36 @@ export function createApiRouter(deps: ApiDependencies): Router {
         if (recentPendingCod >= 5) {
           res.status(429).json({
             error: 'Too many pending Cash on Delivery orders for this mobile number in the last 24 hours.',
+          });
+          return;
+        }
+      }
+
+      // Enforce OTP risk decision when policy explicitly flags phone/order for OTP verification
+      const checkoutOtpCode =
+        typeof (req.body as { checkoutOtpCode?: unknown }).checkoutOtpCode === 'string'
+          ? (req.body as { checkoutOtpCode: string }).checkoutOtpCode.trim()
+          : '';
+      const isAuthenticatedOwner =
+        Boolean(authenticatedCustomerPhone) && authenticatedCustomerPhone === check.normalizedPhone;
+      if (riskReport.decision === 'otp' && !isAuthenticatedOwner) {
+        if (!checkoutOtpCode) {
+          res.status(403).json({
+            error: 'OTP verification is required for this checkout due to risk policy.',
+            code: 'CHECKOUT_OTP_REQUIRED',
+            riskDecision: 'otp',
+          });
+          return;
+        }
+        const otpOk = store.sql.verifyAndConsumeOtp(
+          check.normalizedPhone,
+          'CHECKOUT_RISK',
+          hashOtpChallengeCode(check.normalizedPhone, 'CHECKOUT_RISK', checkoutOtpCode)
+        );
+        if (!otpOk.ok) {
+          res.status(403).json({
+            error: otpOk.error || 'Invalid or expired checkout verification OTP.',
+            code: 'CHECKOUT_OTP_INVALID',
           });
           return;
         }
@@ -1066,9 +1514,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const initialPaymentStatus = paymentMethod === 'COD' ? ('PENDING_COD' as const) : ('PAYMENT_PENDING' as const);
       const initialGatewayRef = paymentMethod === 'COD' ? `COD-${orderId.slice(-8).toUpperCase()}` : `INIT-${orderId.slice(-8).toUpperCase()}`;
 
-      // B02 & B15: Commit order, atomic sequence number, idempotency record, and stock reservation
+      const paymentIntentId = paymentMethod !== 'COD' ? generateSecureId('pi') : null;
+      const callbackToken = paymentMethod !== 'COD' ? generateSecureId('cbtok') : null;
+      const callbackTokenHash = callbackToken ? sha256Hex(callbackToken) : null;
+      const checkoutSessionId = generateSecureId('cs');
+
+      // Regression A / B01 / B02 / B15: Persist order, sub-orders, order items, stock reservations,
+      // stock movements, coupon redemptions, idempotency record, payment intent, digital entitlements,
+      // COD receivables, checkout session, and transactional outbox inside ONE ACID SQLite transaction
       // BEFORE any outbound external payment gateway call.
-      const committed = store.mutate((draft) => {
+      const committed = store.mutateWithSqlHook((draft) => {
         const draftIdem = store.sql.findIdempotencyRecord(scopeKey, cleanIdemKey);
         if (draftIdem) {
           if (draftIdem.requestHash !== requestHash) {
@@ -1087,6 +1542,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const draftEnabledMethods = draft.paymentGateways
           .filter((g) => g.enabled && isPaymentGatewayConfigured(g.id))
           .map((g) => g.id);
+        const draftPimSupport = evaluatePimCheckoutSupport({
+          db: draft,
+          items,
+          division: effectiveDivision,
+          promoCode,
+          paymentMethod,
+          customerPhone: check.normalizedPhone,
+        });
         const quote = splitCartIntoVendorOrders(
           items,
           draft.products,
@@ -1098,6 +1561,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
             shippingZones: draft.shippingZones,
             taxRules: draft.taxRules,
             enabledPaymentMethods: draftEnabledMethods,
+            sellerOffers: draftPimSupport.sellerOffers,
+            externalPromoOverride: draftPimSupport.externalPromoOverride,
           }
         );
 
@@ -1121,14 +1586,21 @@ export function createApiRouter(deps: ApiDependencies): Router {
           orderNumber = `${seqPrefix}${String(bumped).padStart(3, '0')}`;
         }
 
-        // MED-01: Aggregate duplicate (productId, variantId) cart lines before transactional reservation
-        const aggregatedByVariant = new Map<string, { productId: string; variantId: string; quantity: number }>();
+        // MED-01: Aggregate duplicate (productId, variantId, sellerOfferId) cart lines before transactional reservation
+        const aggregatedByVariant = new Map<
+          string,
+          { productId: string; variantId: string; sellerOfferId?: string; quantity: number }
+        >();
         for (const item of items) {
           const qty = Math.floor(Number(item.quantity));
           if (!Number.isFinite(qty) || qty <= 0 || qty > 100) {
             throw new Error('Each item quantity must be between 1 and 100');
           }
-          const key = `${item.productId}::${item.variantId}`;
+          const cleanOfferId =
+            typeof item.sellerOfferId === 'string' && item.sellerOfferId.trim()
+              ? item.sellerOfferId.trim()
+              : undefined;
+          const key = `${item.productId}::${item.variantId}::${cleanOfferId ?? ''}`;
           const prev = aggregatedByVariant.get(key);
           if (prev) {
             prev.quantity += qty;
@@ -1136,19 +1608,42 @@ export function createApiRouter(deps: ApiDependencies): Router {
             aggregatedByVariant.set(key, {
               productId: item.productId,
               variantId: item.variantId,
+              ...(cleanOfferId ? { sellerOfferId: cleanOfferId } : {}),
               quantity: qty,
             });
           }
         }
 
         const reservationInputs: Array<{ productId: string; variantId: string; quantity: number }> = [];
+        const sellerOfferReservations: Array<{ offerId: string; quantity: number }> = [];
+        const bundleProductIds = new Set(
+          draftPimSupport.bundleComponentReservations.map((b) => b.bundleProductId)
+        );
+
         for (const line of aggregatedByVariant.values()) {
           const prod = draft.products.find(
-            (p) => p.id === line.productId && isProductPublishable(p, draft.sellers)
+            (p) => p.id === line.productId && (line.sellerOfferId ? p.active : isProductPublishable(p, draft.sellers))
           );
           const variant = prod?.variants.find((v) => v.id === line.variantId);
           if (!prod || !variant) {
             throw new Error(`Item ${line.variantId} is unavailable`);
+          }
+          if (line.sellerOfferId) {
+            const offer = draftPimSupport.sellerOffers.find((o) => o.id === line.sellerOfferId);
+            if (!offer || offer.status !== 'ACTIVE') {
+              throw new Error(`Seller offer ${line.sellerOfferId} is unavailable`);
+            }
+            if (!isVariantUnlimitedStock(prod, variant) && !offer.unlimitedStock) {
+              if (offer.stock - offer.reservedStock < line.quantity) {
+                throw new Error(`Insufficient stock for seller offer on ${prod.titleEn}`);
+              }
+              sellerOfferReservations.push({ offerId: offer.id, quantity: line.quantity });
+            }
+            continue;
+          }
+          // Bundle products deduct their underlying component variants atomically below
+          if (bundleProductIds.has(prod.id)) {
+            continue;
           }
           if (!isVariantUnlimitedStock(prod, variant)) {
             if (variant.stock - variant.reservedStock < line.quantity) {
@@ -1162,6 +1657,26 @@ export function createApiRouter(deps: ApiDependencies): Router {
                 quantity: line.quantity,
               });
             }
+          }
+        }
+
+        // Reserve bundle component stocks atomically inside the same transaction
+        for (const comp of draftPimSupport.bundleComponentReservations) {
+          const compProd = draft.products.find((p) => p.id === comp.productId);
+          const compVariant = compProd?.variants.find((v) => v.id === comp.variantId);
+          if (!compProd || !compVariant) {
+            throw new Error(`Bundle component ${comp.productId} is unavailable`);
+          }
+          if (!isVariantUnlimitedStock(compProd, compVariant)) {
+            if (compVariant.stock - compVariant.reservedStock < comp.quantity) {
+              throw new Error(`Insufficient bundle component stock for ${compProd.titleEn} (${compVariant.labelEn})`);
+            }
+            compVariant.reservedStock += comp.quantity;
+            reservationInputs.push({
+              productId: compProd.id,
+              variantId: compVariant.id,
+              quantity: comp.quantity,
+            });
           }
         }
 
@@ -1363,12 +1878,205 @@ export function createApiRouter(deps: ApiDependencies): Router {
           return sub;
         });
 
+        if (riskReport.decision === 'manual_review') {
+          timelineEntries.push({
+            status: 'MANUAL_REVIEW_HOLD',
+            note: 'Order flagged for fraud/risk manual review before courier auto-dispatch.',
+            at: nowIso,
+          });
+        }
+
+        const appliedOfferObj = quote.promoCodeApplied
+          ? draft.offers.find((o) => o.code.toUpperCase() === quote.promoCodeApplied)
+          : undefined;
+
         return {
           replayed: false as const,
           order: orderRecord,
           subOrders: createdSubOrders,
           reservationInputs,
+          sellerOfferReservations,
+          appliedPromotionRules: !appliedOfferObj ? draftPimSupport.appliedPromotionRules : [],
+          appliedOfferId: appliedOfferObj?.id ?? null,
         };
+      }, (result) => {
+        // Everything below executes INSIDE the EXACT SAME SQLite BEGIN IMMEDIATE transaction!
+        // Any error here (e.g., saveIdempotencyRecord failure) rolls back 100% of orders, sub-orders, and stock reservations.
+        if (result.replayed) return;
+
+        store.sql.saveIdempotencyRecord({
+          scopeKey,
+          idemKey: cleanIdemKey,
+          requestHash,
+          orderId: result.order.id,
+          createdAt: nowIso,
+        });
+
+        for (const r of result.reservationInputs) {
+          store.sql.recordInventoryReservation({
+            id: generateSecureId('rsv'),
+            orderId: result.order.id,
+            productId: r.productId,
+            variantId: r.variantId,
+            quantity: r.quantity,
+            ttlMinutes: 30,
+          });
+          store.sql.recordStockMovement({
+            id: generateSecureId('smv'),
+            productId: r.productId,
+            variantId: r.variantId,
+            warehouseId: null,
+            orderId: result.order.id,
+            subOrderId: null,
+            movementType: 'RESERVE',
+            deltaStock: 0,
+            deltaReserved: r.quantity,
+            actorId: result.order.customerId ?? result.order.phone,
+            reason: `Checkout reservation for ${result.order.orderNumber}`,
+            createdAt: nowIso,
+          });
+        }
+
+        // Atomically reserve selected multi-vendor seller offer stock inside the same BEGIN IMMEDIATE tx
+        for (const sor of result.sellerOfferReservations) {
+          pim.reserveSellerOfferStockInTx(sor.offerId, sor.quantity);
+        }
+
+        // Atomically record centralized PIM promotion rule usages (enforces global/per-customer/budget limits)
+        for (const pr of result.appliedPromotionRules) {
+          pim.recordPromotionUsageInTx({
+            id: generateSecureId('pmu'),
+            promotionId: pr.promotionId,
+            orderId: result.order.id,
+            customerPhone: result.order.phone,
+            discountPoisha: pr.discountPoisha + pr.shippingDiscountPoisha,
+            snapshot: {
+              slug: pr.slug,
+              code: pr.code,
+              discountPoisha: pr.discountPoisha,
+              shippingDiscountPoisha: pr.shippingDiscountPoisha,
+            },
+            createdAt: nowIso,
+          });
+        }
+
+        if (result.order.promoCodeApplied && result.appliedOfferId) {
+          store.sql.recordCouponRedemption({
+            id: generateSecureId('crd'),
+            offerId: result.appliedOfferId,
+            offerCode: result.order.promoCodeApplied,
+            orderId: result.order.id,
+            customerPhone: result.order.phone,
+            discountPoisha: bdtToPoisha(result.order.promoDiscountBdt),
+            createdAt: nowIso,
+          });
+        }
+
+        // Create locked item-level digital entitlements bound to exact sub-orders
+        for (const sub of result.subOrders) {
+          for (let idx = 0; idx < sub.items.length; idx += 1) {
+            const item = sub.items[idx];
+            if (item.fulfillmentMode === 'digital') {
+              const asset = store.sql.getDigitalAsset(item.productId, item.variantId);
+              store.sql.upsertDigitalEntitlement({
+                id: `ent:${result.order.id}:${item.productId}:${item.variantId}`,
+                orderId: result.order.id,
+                orderNumber: result.order.orderNumber,
+                subOrderId: sub.id,
+                orderItemId: `${item.productId}-${item.variantId}`,
+                productId: item.productId,
+                variantId: item.variantId,
+                assetId: asset?.id ?? null,
+                assetVersion: asset?.version ?? null,
+                assetSha256: asset?.sha256 ?? null,
+                status: 'LOCKED',
+                revokedReason: null,
+                revokedAt: null,
+                createdAt: nowIso,
+                updatedAt: nowIso,
+              });
+            }
+          }
+          // Create independent COD receivable record (status: DUE) for physical COD sub-orders
+          if (paymentMethod === 'COD' && sub.fulfillmentType !== 'DIGITAL') {
+            const subDueBdt = Math.max(0, sub.subtotalBdt - sub.promoShareBdt);
+            store.sql.upsertCodRemittance({
+              id: `codr:${sub.id}`,
+              orderId: result.order.id,
+              subOrderId: sub.id,
+              sellerId: sub.sellerId,
+              courierSlug: 'pending-courier',
+              consignmentRef: null,
+              amountDuePoisha: bdtToPoisha(subDueBdt),
+              amountCollectedPoisha: 0,
+              amountRemittedPoisha: 0,
+              status: 'DUE',
+              collectedAt: null,
+              remittedAt: null,
+              reconciledAt: null,
+              reconciledBy: null,
+              bankOrStatementRef: null,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+        }
+
+        // Create recoverable payment_intent INSIDE the same ACID checkout transaction (BEFORE external gateway call)
+        if (paymentMethod !== 'COD' && paymentIntentId) {
+          store.sql.upsertPaymentIntent({
+            id: paymentIntentId,
+            orderId: result.order.id,
+            orderNumber: result.order.orderNumber,
+            gateway: paymentMethod,
+            environment: paymentEnv,
+            gatewayPaymentId: null,
+            amountBdt: result.order.totalPayableBdt,
+            amountPoisha: bdtToPoisha(result.order.totalPayableBdt),
+            merchantRef: result.order.orderNumber,
+            callbackTokenHash,
+            currency: 'BDT',
+            status: 'INITIATED',
+            verifiedTrxId: null,
+            rawVerificationJson: null,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+
+        // Record checkout_session atomically
+        store.sql.upsertCheckoutSession({
+          id: checkoutSessionId,
+          scopeKey,
+          idempotencyKey: cleanIdemKey,
+          customerPhone: result.order.phone,
+          status: 'COMMITTED',
+          orderId: result.order.id,
+          riskDecision: riskReport.decision,
+          payloadJson: JSON.stringify({
+            orderNumber: result.order.orderNumber,
+            totalPayableBdt: result.order.totalPayableBdt,
+            paymentMethod,
+          }),
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        });
+
+        // Transactional outbox events written inside the same DB commit
+        store.sql.enqueueOutboxEvent({
+          id: generateSecureId('obx'),
+          topic: 'order.created',
+          idempotencyKey: `obx:order.created:${result.order.orderNumber}`,
+          payload: {
+            orderNumber: result.order.orderNumber,
+            totalPayableBdt: result.order.totalPayableBdt,
+            paymentMethod: result.order.paymentMethod,
+            paymentStatus: result.order.paymentStatus,
+            division: result.order.division,
+            riskDecision: riskReport.decision,
+          },
+        });
       });
 
       if (committed.replayed) {
@@ -1387,29 +2095,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
         return;
       }
 
-      // Persist scoped idempotency record & timed inventory reservations (now that parent order row exists in SQL)
-      store.sql.saveIdempotencyRecord({
-        scopeKey,
-        idemKey: cleanIdemKey,
-        requestHash,
-        orderId: committed.order.id,
-        createdAt: nowIso,
-      });
-
-      for (const r of committed.reservationInputs) {
-        store.sql.recordInventoryReservation({
-          id: generateSecureId('rsv'),
-          orderId: committed.order.id,
-          productId: r.productId,
-          variantId: r.variantId,
-          quantity: r.quantity,
-          ttlMinutes: 30,
-        });
-      }
-
-      // B15: Initiate external online payment session AFTER committing local order/reservation
+      // B15: Initiate external online payment session OUTSIDE the DB transaction using committed payment_intent
       let paymentRedirectUrl: string | undefined;
-      if (paymentMethod !== 'COD') {
+      if (paymentMethod !== 'COD' && paymentIntentId) {
         const appBaseUrl =
           process.env.APP_URL?.trim() ||
           preSnap.seoConfig?.canonicalBaseUrl?.trim() ||
@@ -1430,33 +2118,39 @@ export function createApiRouter(deps: ApiDependencies): Router {
           });
 
           paymentRedirectUrl = paymentRes.redirectUrl;
-          store.mutate((draft) => {
-            const ord = draft.orders.find((o) => o.id === committed.order.id);
-            if (ord) {
-              ord.gatewayRef = paymentRes.gatewayRef;
+          store.mutateWithSqlHook(
+            (draft) => {
+              const ord = draft.orders.find((o) => o.id === committed.order.id);
+              if (ord) {
+                ord.gatewayRef = paymentRes.gatewayRef;
+              }
+              const tx = draft.transactions.find((t) => t.orderId === committed.order.id);
+              if (tx) {
+                tx.reference = paymentRes.gatewayRef;
+              }
+            },
+            () => {
+              store.sql.upsertPaymentIntent({
+                id: paymentIntentId,
+                orderId: committed.order.id,
+                orderNumber: committed.order.orderNumber,
+                gateway: paymentMethod,
+                environment: paymentEnv,
+                gatewayPaymentId: paymentRes.gatewayPaymentId || paymentRes.gatewayRef,
+                amountBdt: committed.order.totalPayableBdt,
+                amountPoisha: bdtToPoisha(committed.order.totalPayableBdt),
+                merchantRef: committed.order.orderNumber,
+                callbackTokenHash,
+                currency: 'BDT',
+                status: 'INITIATED',
+                verifiedTrxId: null,
+                rawVerificationJson: null,
+                createdAt: nowIso,
+                updatedAt: new Date().toISOString(),
+              });
             }
-            const tx = draft.transactions.find((t) => t.orderId === committed.order.id);
-            if (tx) {
-              tx.reference = paymentRes.gatewayRef;
-            }
-          });
+          );
           committed.order.gatewayRef = paymentRes.gatewayRef;
-
-          store.sql.upsertPaymentIntent({
-            id: generateSecureId('pi'),
-            orderId: committed.order.id,
-            orderNumber: committed.order.orderNumber,
-            gateway: paymentMethod,
-            environment: paymentEnv,
-            gatewayPaymentId: paymentRes.gatewayPaymentId || paymentRes.gatewayRef,
-            amountBdt: committed.order.totalPayableBdt,
-            currency: 'BDT',
-            status: 'INITIATED',
-            verifiedTrxId: null,
-            rawVerificationJson: null,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
         } catch (gwErr) {
           releaseUnpaidOrderReservation(committed.order.orderNumber, 'FAILED');
           res.status(502).json({
@@ -1562,30 +2256,67 @@ export function createApiRouter(deps: ApiDependencies): Router {
     urlEncodedParser,
     asyncHandler((req, res) => handleSslCommerzCallback(req, res, true))
   );
+  // B09: Authenticate fail/cancel callbacks via intent-bound callback token before mutating pending orders
+  const verifyPaymentFailCancelCallback = (
+    orderNumberOrPaymentId: string,
+    providedToken: string,
+    byGatewayId = false
+  ): { ok: boolean; orderNumber?: string } => {
+    const intent = byGatewayId
+      ? store.sql.findPaymentIntentByOrderOrGatewayId(undefined, orderNumberOrPaymentId)
+      : store.sql.findPaymentIntentByOrderOrGatewayId(orderNumberOrPaymentId);
+    if (!intent || !intent.callbackTokenHash || !providedToken) {
+      return { ok: false };
+    }
+    const providedHash = sha256Hex(providedToken);
+    const a = Buffer.from(providedHash, 'utf8');
+    const b = Buffer.from(intent.callbackTokenHash, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return { ok: false };
+    }
+    return { ok: true, orderNumber: intent.orderNumber };
+  };
+
   router.post('/payments/sslcommerz/fail', urlEncodedParser, (req, res) => {
     const tranId = String(req.body?.tran_id || '').trim();
-    if (tranId) releaseUnpaidOrderReservation(tranId, 'FAILED');
-    res.redirect(302, `/track?orderNumber=${encodeURIComponent(tranId)}&payment=failed`);
+    const cbToken = String(req.query.cb_token || req.body?.cb_token || '').trim();
+    const authCheck = verifyPaymentFailCancelCallback(tranId, cbToken, false);
+    if (!authCheck.ok || !authCheck.orderNumber) {
+      res.status(403).json({ error: 'Unauthenticated payment failure callback rejected.' });
+      return;
+    }
+    releaseUnpaidOrderReservation(authCheck.orderNumber, 'FAILED');
+    res.redirect(302, `/track?orderNumber=${encodeURIComponent(authCheck.orderNumber)}&payment=failed`);
   });
   router.post('/payments/sslcommerz/cancel', urlEncodedParser, (req, res) => {
     const tranId = String(req.body?.tran_id || '').trim();
-    if (tranId) releaseUnpaidOrderReservation(tranId, 'CANCELLED');
-    res.redirect(302, `/track?orderNumber=${encodeURIComponent(tranId)}&payment=cancelled`);
+    const cbToken = String(req.query.cb_token || req.body?.cb_token || '').trim();
+    const authCheck = verifyPaymentFailCancelCallback(tranId, cbToken, false);
+    if (!authCheck.ok || !authCheck.orderNumber) {
+      res.status(403).json({ error: 'Unauthenticated payment cancellation callback rejected.' });
+      return;
+    }
+    releaseUnpaidOrderReservation(authCheck.orderNumber, 'CANCELLED');
+    res.redirect(302, `/track?orderNumber=${encodeURIComponent(authCheck.orderNumber)}&payment=cancelled`);
   });
 
   const handleBkashCallback = async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const paymentId = String(req.query.paymentID || req.body?.paymentID || '').trim();
     const status = String(req.query.status || req.body?.status || '').trim().toLowerCase();
+    const cbToken = String(req.query.cb_token || req.body?.cb_token || '').trim();
     if (!paymentId) {
       res.status(400).json({ error: 'Missing bKash paymentID.' });
       return;
     }
     const intent = store.sql.findPaymentIntentByOrderOrGatewayId(undefined, paymentId);
     if (status && status !== 'success') {
-      if (intent) {
-        releaseUnpaidOrderReservation(intent.orderNumber, status === 'cancel' ? 'CANCELLED' : 'FAILED');
+      const authCheck = verifyPaymentFailCancelCallback(paymentId, cbToken, true);
+      if (!authCheck.ok || !authCheck.orderNumber) {
+        res.status(403).json({ error: 'Unauthenticated bKash failure/cancel callback rejected.' });
+        return;
       }
+      releaseUnpaidOrderReservation(authCheck.orderNumber, status === 'cancel' ? 'CANCELLED' : 'FAILED');
       res.redirect(302, `/track?payment=${encodeURIComponent(status)}`);
       return;
     }
@@ -1835,7 +2566,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   );
 
-  // Server-verified Instant Digital & E-Book Download Endpoint (D04, C03)
+  // Server-verified Instant Digital & E-Book Download Endpoint (Regression B / B07 / C03 / D04 / D13)
   router.get('/orders/:orderNumber/downloads/:itemId', trackRateLimiter, (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const orderNumber = req.params.orderNumber.trim().toUpperCase();
@@ -1847,12 +2578,20 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const order = db.orders.find((o) => o.orderNumber.toUpperCase() === orderNumber);
     let authorized = false;
 
+    // C03: Strict capability token separation — ONLY DIGITAL_DOWNLOAD tokens grant downloads (NEVER ORDER_TRACK!)
     if (order && tokenRaw) {
-      const cap =
-        verifyScopedCapabilityToken(tokenRaw, 'DIGITAL_DOWNLOAD') ||
-        verifyScopedCapabilityToken(tokenRaw, 'ORDER_TRACK');
+      const cap = verifyScopedCapabilityToken(tokenRaw, 'DIGITAL_DOWNLOAD');
       if (cap && cap.orderNumber?.toUpperCase() === order.orderNumber.toUpperCase()) {
         authorized = true;
+      }
+    }
+    if (order && !authorized) {
+      const bearer = extractBearerToken(req);
+      if (bearer) {
+        const verified = verifyLiveSessionClaims(store, bearer);
+        if (verified.valid && verified.claims.role === 'CUSTOMER' && verified.claims.customerPhone === order.phone) {
+          authorized = true;
+        }
       }
     }
     if (order && !authorized && phoneRaw) {
@@ -1867,11 +2606,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     if (order.paymentStatus === 'REFUNDED') {
-      res.status(403).json({ error: 'Download revoked because this order was refunded' });
+      res.status(403).json({ error: 'Download revoked because this order was fully refunded' });
       return;
     }
 
-    if (order.paymentStatus !== 'PAID') {
+    // Regression B fix: PARTIAL_PAID (e.g. after partial refund of a sibling sub-order) MUST NOT block
+    // unrefunded sibling digital items — authorize strictly via independent item-level digital_entitlements!
+    if (order.paymentStatus !== 'PAID' && order.paymentStatus !== 'PARTIAL_PAID') {
       res.status(403).json({ error: 'Payment must be verified before downloading digital items' });
       return;
     }
@@ -1879,8 +2620,22 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const deliverable = (order.digitalDeliverables || []).find(
       (d) => d.itemId === itemId || d.variantId === itemId
     );
-    if (!deliverable || !deliverable.unlocked) {
-      res.status(404).json({ error: 'Unlocked digital deliverable not found for this order' });
+    if (!deliverable) {
+      res.status(404).json({ error: 'Digital deliverable not found for this order' });
+      return;
+    }
+
+    const entitlement = store.sql.findDigitalEntitlement(
+      order.id,
+      deliverable.productId,
+      deliverable.variantId
+    );
+    if (entitlement?.status === 'REVOKED' || !deliverable.unlocked) {
+      res.status(403).json({ error: 'Download revoked because this digital item was refunded' });
+      return;
+    }
+    if (entitlement && entitlement.status !== 'ACTIVE') {
+      res.status(403).json({ error: 'Digital entitlement is not active for this item' });
       return;
     }
 
@@ -1892,7 +2647,11 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const safeBinaryName = sanitizeDownloadFilename(binaryAsset.originalFilename);
         res.setHeader('Content-Type', binaryAsset.mimeType || 'application/octet-stream');
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.setHeader('X-Asset-SHA256', binaryAsset.sha256);
+        res.setHeader('X-Asset-SHA256', entitlement?.assetSha256 || binaryAsset.sha256);
+        res.setHeader('X-Asset-Version', entitlement?.assetVersion || binaryAsset.version);
+        if (entitlement) {
+          res.setHeader('X-Entitlement-Id', entitlement.id);
+        }
         res.setHeader('Content-Disposition', `attachment; filename="${safeBinaryName}"`);
         fs.createReadStream(assetPath).pipe(res);
         return;
@@ -2044,14 +2803,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
   // Authentication (Admin, Staff, Seller + TOTP MFA + Revocable Logout)
   // ---------------------------------------------------------------------------
   function getConfiguredEnvAdminPasscode(): { raw: string; unquoted: string } | null {
-    const raw = process.env.ADMIN_PASSCODE?.trim();
-    if (!raw) return null;
-    const unquoted = raw.replace(/^["']|["']$/g, '').trim();
-    if (!unquoted) return null;
-    if (/^(my_admin_passcode|your_admin_passcode|change_me|placeholder)$/i.test(unquoted)) {
-      return null;
-    }
-    return { raw, unquoted };
+    return resolveConfiguredEnvAdminPasscode(process.env.ADMIN_PASSCODE);
   }
 
   router.get('/auth/admin-status', (_req: Request, res: Response) => {
@@ -2129,7 +2881,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
     res.status(201).json({ token, role: 'ADMIN', roleId: 'role-super-admin', permissions: ['*'] });
   });
 
-  router.post('/auth/admin-login', authRateLimiter, async (req: Request, res: Response) => {
+  router.post('/auth/admin-login', authRateLimiter, asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { passcode, email, password, totpCode } = req.body as {
       passcode?: string;
@@ -2208,6 +2960,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
         const target = draft.staffUsers.find((u) => u.id === staff.id);
         if (target) target.lastLoginAt = new Date().toISOString();
       });
+      const staffSessionTtl = getSessionTtlSeconds();
+      const staffSessionJti = generateSecureId('ses', 12);
       const token = signSessionToken(
         {
           role: 'ADMIN',
@@ -2218,9 +2972,21 @@ export function createApiRouter(deps: ApiDependencies): Router {
           email: staff.email,
           tv: sec.tokenVersion,
           mfaVerified: sec.mfaEnabled,
+          jti: staffSessionJti,
         },
-        getSessionTtlSeconds()
+        staffSessionTtl
       );
+      store.sql.createUserSession({
+        jti: staffSessionJti,
+        actorType: 'STAFF',
+        actorId: staff.id,
+        mfaVerified: sec.mfaEnabled,
+        ip: req.ip || null,
+        userAgent: String(req.headers['user-agent'] || '').slice(0, 240) || null,
+        revokedAt: null,
+        expiresAt: new Date(Date.now() + staffSessionTtl * 1000).toISOString(),
+        createdAt: new Date().toISOString(),
+      });
       emitStructuredAuditLog({
         actorId: staff.id,
         actorRole: staff.roleId,
@@ -2329,6 +3095,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
 
     store.sql.clearAuthLockout(adminLockKey);
+    const adminSessionTtl = getSessionTtlSeconds();
+    const adminSessionJti = generateSecureId('ses', 12);
     const token = signSessionToken(
       {
         role: 'ADMIN',
@@ -2338,9 +3106,21 @@ export function createApiRouter(deps: ApiDependencies): Router {
         email: 'admin@baharimart.com',
         tv: sec.tokenVersion,
         mfaVerified: sec.mfaEnabled,
+        jti: adminSessionJti,
       },
-      getSessionTtlSeconds()
+      adminSessionTtl
     );
+    store.sql.createUserSession({
+      jti: adminSessionJti,
+      actorType: 'ADMIN',
+      actorId: 'super-admin',
+      mfaVerified: sec.mfaEnabled,
+      ip: req.ip || null,
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 240) || null,
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + adminSessionTtl * 1000).toISOString(),
+      createdAt: new Date().toISOString(),
+    });
     emitStructuredAuditLog({
       actorId: 'super-admin',
       actorRole: 'ADMIN',
@@ -2358,9 +3138,9 @@ export function createApiRouter(deps: ApiDependencies): Router {
       permissions: ['*'],
       mfaEnabled: sec.mfaEnabled,
     });
-  });
+  }));
 
-  // Revocable server-side logout (HIGH-08)
+  // Revocable server-side logout (HIGH-08 / C02)
   router.post('/auth/logout', (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const token = extractBearerToken(req);
@@ -2368,6 +3148,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
       const verified = verifyLiveSessionClaims(store, token);
       if (verified.valid && verified.claims.jti) {
         store.sql.revokeToken(verified.claims.jti, verified.claims.exp);
+        store.sql.revokeUserSession(verified.claims.jti);
         emitStructuredAuditLog({
           actorId:
             verified.claims.staffId ||
@@ -3267,29 +4048,62 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
 
       try {
-        const settlement = store.mutate((draft) => {
-          const seller = draft.sellers.find((s) => s.id === sellerId);
-          if (!seller) throw new Error('Seller not found');
-          // HIGH-02: Withdraw ONLY cleared, DELIVERED + PAID sub-orders past return holdback window
-          const fin = computeSellerFinancials(draft, sellerId);
-          if (fin.availableBalanceBdt <= 0) {
-            throw new Error(
-              'No cleared payout balance available to withdraw yet (orders must be DELIVERED, PAID, and past the return window).'
-            );
+        // C06: Enforce KYC & payout verification when ENFORCE_SELLER_KYC=true or when a KYC profile exists
+        const existingKyc = store.sql.getSellerKycProfile(sellerId);
+        if (process.env.ENFORCE_SELLER_KYC === 'true' || existingKyc) {
+          try {
+            assertSellerEligibleForPayout(store, sellerId);
+          } catch (kycErr) {
+            res.status(403).json({
+              error:
+                kycErr instanceof Error
+                  ? kycErr.message
+                  : 'Seller KYC & payout account verification is required before withdrawal.',
+              code: 'SELLER_KYC_REQUIRED',
+            });
+            return;
           }
-          const rec = {
-            id: generateSecureId('stl'),
-            sellerId,
-            sellerName: seller.storeName,
-            amountBdt: fin.availableBalanceBdt,
-            bankOrWalletRef: bankOrWalletRef.trim(),
-            status: 'REQUESTED' as const,
-            requestedAt: new Date().toISOString(),
-            paidAt: null,
-          };
-          draft.settlements.unshift(rec);
-          return rec;
-        });
+        }
+
+        const settlement = store.mutateWithSqlHook(
+          (draft) => {
+            const seller = draft.sellers.find((s) => s.id === sellerId);
+            if (!seller) throw new Error('Seller not found');
+            // HIGH-02: Withdraw ONLY cleared, DELIVERED + PAID sub-orders past return holdback window
+            const fin = computeSellerFinancials(draft, sellerId);
+            if (fin.availableBalanceBdt <= 0) {
+              throw new Error(
+                'No cleared payout balance available to withdraw yet (orders must be DELIVERED, PAID, and past the return window).'
+              );
+            }
+            const rec = {
+              id: generateSecureId('stl'),
+              sellerId,
+              sellerName: seller.storeName,
+              amountBdt: fin.availableBalanceBdt,
+              bankOrWalletRef: bankOrWalletRef.trim(),
+              status: 'REQUESTED' as const,
+              requestedAt: new Date().toISOString(),
+              paidAt: null,
+            };
+            draft.settlements.unshift(rec);
+            return rec;
+          },
+          (rec) => {
+            store.sql.upsertSettlementApproval({
+              settlementId: rec.id,
+              requestedBy: sellerId,
+              approvalStatus: 'REQUESTED',
+              approvedBy: null,
+              approvedAt: null,
+              disbursedBy: null,
+              disbursedAt: null,
+              bankOrWalletRef: rec.bankOrWalletRef,
+              rejectionReason: null,
+              updatedAt: rec.requestedAt,
+            });
+          }
+        );
 
         queue.enqueue('SETTLEMENT_DISBURSEMENT', `stl:${settlement.id}`, {
           settlementId: settlement.id,
@@ -3301,6 +4115,37 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
     }
   );
+
+  // ---------------------------------------------------------------------------
+  // Seller KYC & Payout Account Verification (C06)
+  // ---------------------------------------------------------------------------
+  router.get('/seller/kyc', requireRole('SELLER'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sellerId = req.auth!.sellerId!;
+    const profile = store.sql.getSellerKycProfile(sellerId);
+    res.json({ kyc: profile ? sanitizeSellerKycForResponse(profile) : null });
+  });
+
+  router.post('/seller/kyc', requireRole('SELLER'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const sellerId = req.auth!.sellerId!;
+    try {
+      const profile = submitSellerKycProfile(store, sellerId, req.body || {});
+      emitStructuredAuditLog({
+        actorId: sellerId,
+        actorRole: 'SELLER',
+        action: 'SELLER_KYC_SUBMIT',
+        resource: 'seller_kyc',
+        resourceId: sellerId,
+        outcome: 'SUCCESS',
+        ip: req.ip,
+        summary: `Seller ${sellerId} submitted KYC verification profile (${profile.mfsProvider || profile.bankName || 'payout'})`,
+      });
+      res.status(201).json({ kyc: sanitizeSellerKycForResponse(profile) });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'KYC submission failed' });
+    }
+  });
 
   // ---------------------------------------------------------------------------
   // Admin Workspace Routes (Granular RBAC — CRIT-04)
@@ -3566,69 +4411,299 @@ export function createApiRouter(deps: ApiDependencies): Router {
     }
   );
 
+  // Admin Seller KYC Review (C06)
+  router.get('/admin/sellers/kyc', requirePermission('marketplace.manage'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+    const profiles = store.sql.listSellerKycProfiles(statusFilter).map(sanitizeSellerKycForResponse);
+    res.json({ kycProfiles: profiles });
+  });
+
+  router.patch('/admin/sellers/:sellerId/kyc', requirePermission('marketplace.manage'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { sellerId } = req.params;
+    const reviewerId = req.auth?.staffId || req.auth?.email || 'super-admin';
+    const body = (req.body || {}) as {
+      decision?: 'VERIFIED' | 'REJECTED';
+      verifyPayoutAccount?: boolean;
+      rejectionReason?: string;
+    };
+    if (body.decision !== 'VERIFIED' && body.decision !== 'REJECTED') {
+      res.status(400).json({ error: 'decision must be VERIFIED or REJECTED' });
+      return;
+    }
+    try {
+      const reviewed = reviewSellerKycProfile(store, {
+        sellerId,
+        decision: body.decision,
+        verifyPayoutAccount: body.verifyPayoutAccount,
+        rejectionReason: body.rejectionReason,
+        reviewerId,
+      });
+      recordActivity(
+        req,
+        'UPDATE',
+        'seller_kyc',
+        `Reviewed KYC for seller ${sellerId}: ${reviewed.kycStatus} (payoutVerified=${reviewed.payoutVerified})`,
+        sellerId
+      );
+      res.json({ kyc: sanitizeSellerKycForResponse(reviewed) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Seller KYC review failed';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  // Admin COD Remittance Reconciliation (B04 / B06)
+  router.get('/admin/cod-remittances', requirePermission('finance.manage'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+    const validStatuses = ['DUE', 'COLLECTED', 'REMITTED', 'RECONCILED', 'DISPUTED'] as const;
+    type ValidRemitStatus = (typeof validStatuses)[number];
+    const statusFilter =
+      rawStatus && (validStatuses as readonly string[]).includes(rawStatus)
+        ? (rawStatus as ValidRemitStatus)
+        : undefined;
+    res.json({ remittances: store.sql.listCodRemittances(statusFilter) });
+  });
+
+  router.post('/admin/cod-remittances/:id/reconcile', requirePermission('finance.manage'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { id } = req.params;
+    const body = (req.body || {}) as {
+      amountRemittedBdt?: number;
+      remittedAmountBdt?: number;
+      bankOrStatementRef?: string;
+      targetStatus?: 'REMITTED' | 'RECONCILED';
+    };
+    const actorId = req.auth?.staffId || req.auth?.email || 'super-admin';
+    try {
+      const remittance = reconcileCodRemittance(store, {
+        remittanceIdOrSubOrderId: id,
+        remittedAmountBdt: Number(body.remittedAmountBdt ?? body.amountRemittedBdt),
+        bankOrStatementRef: String(body.bankOrStatementRef || ''),
+        actorId,
+        targetStatus: body.targetStatus,
+      });
+      recordActivity(
+        req,
+        'RECONCILE',
+        'cod_remittance',
+        `Reconciled COD remittance ${remittance.id} (${remittance.status}) ref=${body.bankOrStatementRef}`,
+        remittance.id
+      );
+      res.json({ remittance });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'COD remittance reconciliation failed';
+      res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
+    }
+  });
+
+  // Admin Outbox Inspection & Worker Drain (D07)
+  router.get('/admin/outbox', requirePermission('system.manage'), (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit) || 50));
+    res.json({ events: store.sql.listOutboxEvents(limit, statusFilter) });
+  });
+
+  router.post(
+    '/admin/outbox/process',
+    requirePermission('system.manage'),
+    asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const limit = Math.min(100, Math.max(1, Number((req.body as { limit?: number })?.limit) || 25));
+      const worker = new OutboxWorkerService(store, `admin:${req.auth?.staffId || 'super-admin'}`);
+      const summary = await worker.processNextBatch(limit);
+      recordActivity(
+        req,
+        'PROCESS',
+        'outbox',
+        `Processed outbox batch: ${summary.completed} completed, ${summary.failed} retried, ${summary.deadLettered} dead-lettered`
+      );
+      res.json({ summary });
+    })
+  );
+
+  // Maker-Checker Settlement Approval (Step 1 of 2 — C06 / B04)
+  router.post(
+    '/admin/settlements/:settlementId/approve',
+    requirePermission('finance.manage'),
+    (req: AuthenticatedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const { settlementId } = req.params;
+      const approverId = req.auth?.staffId || req.auth?.email || 'super-admin';
+      const snap = store.snapshot();
+      const stl = snap.settlements.find((s) => s.id === settlementId);
+      if (!stl) {
+        res.status(404).json({ error: 'Settlement record not found' });
+        return;
+      }
+      if (stl.status === 'PAID') {
+        res.status(409).json({ error: 'Settlement is already marked PAID' });
+        return;
+      }
+      const existingKyc = store.sql.getSellerKycProfile(stl.sellerId);
+      if (process.env.ENFORCE_SELLER_KYC === 'true' || existingKyc) {
+        try {
+          assertSellerEligibleForPayout(store, stl.sellerId);
+        } catch (kycErr) {
+          res.status(403).json({
+            error:
+              kycErr instanceof Error
+                ? kycErr.message
+                : 'Seller KYC verification must be VERIFIED before settlement approval.',
+            code: 'SELLER_KYC_REQUIRED',
+          });
+          return;
+        }
+      }
+      const nowIso = new Date().toISOString();
+      store.sql.upsertSettlementApproval({
+        settlementId: stl.id,
+        requestedBy: stl.sellerId,
+        approvalStatus: 'APPROVED',
+        approvedBy: approverId,
+        approvedAt: nowIso,
+        disbursedBy: null,
+        disbursedAt: null,
+        bankOrWalletRef: stl.bankOrWalletRef,
+        rejectionReason: null,
+        updatedAt: nowIso,
+      });
+      const approval = store.sql.getSettlementApproval(stl.id);
+      recordActivity(req, 'APPROVE', 'settlement', `Approved settlement ৳${stl.amountBdt} for ${stl.sellerName} (maker-checker step 1)`, stl.id);
+      res.json({ settlement: stl, approval });
+    }
+  );
+
   router.patch('/admin/settlements/:settlementId', requirePermission('finance.manage'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { settlementId } = req.params;
     const { externalReference } = (req.body || {}) as { externalReference?: string };
     const cleanRef = typeof externalReference === 'string' ? externalReference.trim() : '';
+    const disburserId = req.auth?.staffId || req.auth?.email || 'super-admin';
     if (process.env.NODE_ENV === 'production' && cleanRef.length < 4) {
       res.status(400).json({
         error: 'External bank/MFS disbursement reference (externalReference) is required in production.',
       });
       return;
     }
-    try {
-      const updated = store.mutate((draft) => {
-        const stl = draft.settlements.find((s) => s.id === settlementId);
-        if (!stl) throw new Error('Settlement record not found');
-        if (stl.status === 'PAID') throw new Error('Settlement is already marked PAID');
-        const payoutRef = cleanRef || stl.bankOrWalletRef;
-        if (
-          cleanRef &&
-          draft.transactions.some((t) => t.type === 'SETTLEMENT' && t.reference === cleanRef)
-        ) {
-          throw new Error('Duplicate external disbursement reference already recorded.');
-        }
-        stl.status = 'PAID';
-        stl.paidAt = new Date().toISOString();
-        draft.transactions.unshift({
-          id: generateSecureId('tx'),
-          txNumber: `TX-STL-${stl.id.slice(-6).toUpperCase()}`,
-          gatewayMethod: 'BANK_SETTLEMENT',
-          type: 'SETTLEMENT',
-          amountBdt: stl.amountBdt,
-          feeBdt: 0,
-          netAmountBdt: stl.amountBdt,
-          status: 'CLEARED',
-          reference: payoutRef,
-          note: `Disbursed vendor settlement to ${stl.sellerName} (Ref: ${payoutRef})`,
-          createdAt: stl.paidAt,
+
+    const snap = store.snapshot();
+    const targetStl = snap.settlements.find((s) => s.id === settlementId);
+    if (!targetStl) {
+      res.status(404).json({ error: 'Settlement record not found' });
+      return;
+    }
+
+    // C06: Enforce KYC & payout verification before disbursement when ENFORCE_SELLER_KYC=true or KYC profile exists
+    const existingKyc = store.sql.getSellerKycProfile(targetStl.sellerId);
+    if (process.env.ENFORCE_SELLER_KYC === 'true' || existingKyc) {
+      try {
+        assertSellerEligibleForPayout(store, targetStl.sellerId);
+      } catch (kycErr) {
+        res.status(403).json({
+          error:
+            kycErr instanceof Error
+              ? kycErr.message
+              : 'Seller KYC & payout account verification is required before disbursement.',
+          code: 'SELLER_KYC_REQUIRED',
         });
-        const amountPoisha = bdtToPoisha(stl.amountBdt);
-        if (amountPoisha > 0) {
-          store.sql.appendBalancedLedgerJournal(`jrn:stl:${stl.id}`, [
-            {
-              accountCode: 'SELLER_PAYABLE',
-              direction: 'DEBIT',
-              amountPoisha,
-              sellerId: stl.sellerId,
-              referenceId: payoutRef,
-              memo: `Vendor payout disbursed to ${stl.sellerName}`,
-            },
-            {
-              accountCode: 'CASH_BANK_DISBURSEMENT',
-              direction: 'CREDIT',
-              amountPoisha,
-              sellerId: stl.sellerId,
-              referenceId: payoutRef,
-              memo: `Bank/MFS outflow for settlement ${stl.id}`,
-            },
-          ]);
+        return;
+      }
+    }
+
+    // Maker-Checker separation (B04 / C06): enforce approval & dual-operator separation
+    const approval = store.sql.getSettlementApproval(settlementId);
+    const enforceMakerChecker =
+      process.env.ENFORCE_SETTLEMENT_MAKER_CHECKER === 'true' || Boolean(approval?.approvedBy);
+    if (enforceMakerChecker) {
+      if (!approval || approval.approvalStatus !== 'APPROVED' || !approval.approvedBy) {
+        res.status(409).json({
+          error: 'Settlement must be explicitly approved via /admin/settlements/:id/approve before disbursement.',
+          code: 'APPROVAL_REQUIRED',
+        });
+        return;
+      }
+      if (approval.approvedBy === disburserId) {
+        res.status(403).json({
+          error: 'Maker-checker violation: the same administrator cannot both approve and disburse a settlement.',
+          code: 'MAKER_CHECKER_VIOLATION',
+        });
+        return;
+      }
+    }
+
+    try {
+      const updated = store.mutateWithSqlHook(
+        (draft) => {
+          const stl = draft.settlements.find((s) => s.id === settlementId);
+          if (!stl) throw new Error('Settlement record not found');
+          if (stl.status === 'PAID') throw new Error('Settlement is already marked PAID');
+          const payoutRef = cleanRef || stl.bankOrWalletRef;
+          if (
+            cleanRef &&
+            draft.transactions.some((t) => t.type === 'SETTLEMENT' && t.reference === cleanRef)
+          ) {
+            throw new Error('Duplicate external disbursement reference already recorded.');
+          }
+          stl.status = 'PAID';
+          stl.paidAt = new Date().toISOString();
+          draft.transactions.unshift({
+            id: generateSecureId('tx'),
+            txNumber: `TX-STL-${stl.id.slice(-6).toUpperCase()}`,
+            gatewayMethod: 'BANK_SETTLEMENT',
+            type: 'SETTLEMENT',
+            amountBdt: stl.amountBdt,
+            feeBdt: 0,
+            netAmountBdt: stl.amountBdt,
+            status: 'CLEARED',
+            reference: payoutRef,
+            note: `Disbursed vendor settlement to ${stl.sellerName} (Ref: ${payoutRef})`,
+            createdAt: stl.paidAt,
+          });
+          return { stl, payoutRef };
+        },
+        ({ stl, payoutRef }) => {
+          const amountPoisha = bdtToPoisha(stl.amountBdt);
+          if (amountPoisha > 0) {
+            store.sql.appendBalancedLedgerJournal(`jrn:stl:${stl.id}`, [
+              {
+                accountCode: 'SELLER_PAYABLE',
+                direction: 'DEBIT',
+                amountPoisha,
+                sellerId: stl.sellerId,
+                referenceId: payoutRef,
+                memo: `Vendor payout disbursed to ${stl.sellerName}`,
+              },
+              {
+                accountCode: 'CASH_BANK_DISBURSEMENT',
+                direction: 'CREDIT',
+                amountPoisha,
+                sellerId: stl.sellerId,
+                referenceId: payoutRef,
+                memo: `Bank/MFS outflow for settlement ${stl.id}`,
+              },
+            ]);
+          }
+          const nowIso = stl.paidAt || new Date().toISOString();
+          store.sql.upsertSettlementApproval({
+            settlementId: stl.id,
+            requestedBy: approval?.requestedBy || stl.sellerId,
+            approvalStatus: 'PAID',
+            approvedBy: approval?.approvedBy || null,
+            approvedAt: approval?.approvedAt || null,
+            disbursedBy: disburserId,
+            disbursedAt: nowIso,
+            bankOrWalletRef: payoutRef,
+            rejectionReason: null,
+            updatedAt: nowIso,
+          });
         }
-        return stl;
-      });
-      recordActivity(req, 'UPDATE', 'settlement', `Disbursed ৳${updated.amountBdt} to ${updated.sellerName}`, updated.id);
-      res.json({ settlement: updated });
+      );
+      recordActivity(req, 'UPDATE', 'settlement', `Disbursed ৳${updated.stl.amountBdt} to ${updated.stl.sellerName}`, updated.stl.id);
+      res.json({ settlement: updated.stl });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Settlement update failed';
       res.status(msg.includes('not found') ? 404 : 400).json({ error: msg });
@@ -3672,7 +4747,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
             order.paymentStatus =
               allRefundedOrCancelled || nextPaid === 0 ? 'REFUNDED' : 'PARTIAL_PAID';
 
-            // Revoke ONLY digital deliverables & license keys belonging to the refunded sub-order
+            // Revoke ONLY digital deliverables, normalized digital_entitlements & license keys belonging to the refunded sub-order
             const refundedProductKeys = new Set(
               sub.items.map((item) => `${item.productId}::${item.variantId}`)
             );
@@ -3684,6 +4759,11 @@ export function createApiRouter(deps: ApiDependencies): Router {
                 }
               }
             }
+            store.sql.revokeDigitalEntitlementsForSubOrder(
+              sub.id,
+              `Sub-order ${sub.subOrderNumber} refunded (${ret.id})`,
+              ret.resolvedAt
+            );
             for (const lk of draft.licenseKeys) {
               if (lk.orderNumber === order.orderNumber && refundedProductIds.has(lk.productId)) {
                 lk.status = 'REVOKED';
@@ -4035,6 +5115,7 @@ export function createApiRouter(deps: ApiDependencies): Router {
   registerMarketingAndSeoRoutes(router, { store, cache, requirePermission, recordActivity });
   registerSystemAndAccessRoutes(router, { store, cache, requirePermission, requireSuperAdmin, recordActivity });
   registerFraudAndCheckoutRoutes(router, { store, requirePermission, recordActivity });
+  registerPimRoutes(router, { store, cache, requireRole, requirePermission, recordActivity });
 
   return router;
 }

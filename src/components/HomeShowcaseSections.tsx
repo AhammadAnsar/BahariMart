@@ -181,17 +181,17 @@ export function HomeFeaturedSection({
       >
         <div className="flex items-end justify-between gap-3">
           <div>
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B45324]">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B45309]">
               {isBn ? 'সম্পাদকের নির্বাচন' : "Editor's Pick"}
             </p>
-            <h2 className="font-editorial text-[19px] font-bold tracking-tight text-zinc-900 mt-0.5">
+            <h2 className="font-editorial text-[19px] font-bold tracking-tight text-[#18181B] mt-0.5">
               {isBn ? 'ফিচারড প্রোডাক্ট' : 'Featured Products'}
             </h2>
           </div>
           <AppLink
             to={{ kind: 'shop' }}
             onNavigate={onNavigate}
-            className="inline-flex items-center gap-0.5 text-[12.5px] font-semibold text-[#1C2E3F] shrink-0"
+            className="inline-flex items-center gap-0.5 text-[12.5px] font-semibold text-[#14532D] shrink-0"
           >
             <span>{isBn ? 'সব দেখুন' : 'See all'}</span>
             <ChevronRight className="w-4 h-4" aria-hidden="true" />
@@ -199,11 +199,11 @@ export function HomeFeaturedSection({
         </div>
 
         {/* Lead Warm Paper Feature Card */}
-        <article className="bg-[#FAF6EF] border border-[#E7DEC8] rounded-[22px] overflow-hidden">
+        <article className="bg-white border border-[#E5E4DF] rounded-2xl overflow-hidden">
           <AppLink
             to={{ kind: 'product', slug: lead.slug }}
             onNavigate={onNavigate}
-            className="block aspect-[16/10] bg-[#EFE9DD] overflow-hidden"
+            className="block aspect-[16/10] bg-[#F3F2EE] overflow-hidden"
           >
             {lead.imageUrl ? (
               <img
@@ -217,8 +217,8 @@ export function HomeFeaturedSection({
             )}
           </AppLink>
           <div className="p-4 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-600">
-              <span className="font-semibold text-[#9A4A24] truncate">
+            <div className="flex items-center justify-between gap-2 text-[11px] text-[#52525B]">
+              <span className="font-semibold text-[#14532D] truncate">
                 {isBn ? lead.categoryBn : lead.categoryEn}
               </span>
               {leadSnap.hasVariants && (
@@ -230,22 +230,22 @@ export function HomeFeaturedSection({
             <AppLink
               to={{ kind: 'product', slug: lead.slug }}
               onNavigate={onNavigate}
-              className="block font-editorial text-[17px] font-bold text-zinc-900 leading-snug"
+              className="block font-editorial text-[17px] font-bold text-[#18181B] leading-snug"
             >
               {leadTitle}
             </AppLink>
-            <p className="text-xs text-zinc-600 line-clamp-2 leading-relaxed">{leadSubtitle}</p>
+            <p className="text-xs text-[#52525B] line-clamp-2 leading-relaxed">{leadSubtitle}</p>
             <div className="flex items-baseline gap-2 pt-0.5">
-              <span className="font-mono-tabular text-lg font-bold text-zinc-950">
+              <span className="font-mono-tabular text-lg font-bold text-[#14532D]">
                 {formatBdtPrice(leadSnap.displayPrice, lang)}
               </span>
               {leadSnap.originalPrice && (
-                <span className="font-mono-tabular text-xs text-zinc-400 line-through">
+                <span className="font-mono-tabular text-xs text-[#71717A] line-through">
                   {formatBdtPrice(leadSnap.originalPrice, lang)}
                 </span>
               )}
               {leadSnap.savingsPct > 0 && (
-                <span className="text-[11px] font-semibold text-[#B45324] font-mono-tabular">
+                <span className="text-[11px] font-semibold text-[#B45309] font-mono-tabular">
                   {formatNumber(leadSnap.savingsPct, lang)}% {isBn ? 'ছাড়' : 'off'}
                 </span>
               )}
@@ -289,12 +289,12 @@ export function HomeFeaturedSection({
       aria-label={isBn ? 'ফিচারড প্রোডাক্ট' : 'Featured Products'}
       className="space-y-6"
     >
-      <div className="flex items-end justify-between gap-4 pb-4 border-b border-zinc-200/80">
+      <div className="flex items-end justify-between gap-4 pb-4 border-b border-[#E5E4DF]">
         <div>
-          <p className="text-xs font-semibold uppercase tracking-wider text-[#B45324]">
+          <p className="text-xs font-semibold uppercase tracking-wider text-[#B45309]">
             {isBn ? 'সম্পাদকের বিশেষ নির্বাচন' : "Editor's Curated Selection"}
           </p>
-          <h2 className="font-editorial text-2xl font-bold tracking-tight text-zinc-900 mt-0.5">
+          <h2 className="font-editorial text-2xl font-bold tracking-tight text-[#18181B] mt-0.5">
             {isBn ? 'ফিচারড প্রোডাক্ট' : 'Featured Products'}
           </h2>
         </div>
@@ -302,7 +302,7 @@ export function HomeFeaturedSection({
         <AppLink
           to={{ kind: 'shop' }}
           onNavigate={onNavigate}
-          className="inline-flex items-center gap-1 text-xs font-semibold text-zinc-700 hover:text-zinc-950 transition-colors shrink-0"
+          className="inline-flex items-center gap-1 text-xs font-semibold text-[#14532D] hover:underline transition-colors shrink-0"
         >
           <span>{isBn ? 'সব ফিচারড দেখুন' : 'View all featured'}</span>
           <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
@@ -311,12 +311,12 @@ export function HomeFeaturedSection({
 
       {/* 12-Col Asymmetric Bento: 5-Col Lead Feature Plate + 7-Col 2×2 Horizontal Plates */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-        <article className="lg:col-span-5 bg-[#FAF6EF] border border-[#E6DCC8] rounded-[24px] overflow-hidden flex flex-col justify-between group">
+        <article className="lg:col-span-5 bg-white border border-[#E5E4DF] rounded-2xl overflow-hidden flex flex-col justify-between group">
           <div>
             <AppLink
               to={{ kind: 'product', slug: lead.slug }}
               onNavigate={onNavigate}
-              className="block relative aspect-[4/3] bg-[#EFE9DD] overflow-hidden"
+              className="block relative aspect-[4/3] bg-[#F3F2EE] overflow-hidden"
             >
               {lead.imageUrl ? (
                 <img
@@ -329,18 +329,18 @@ export function HomeFeaturedSection({
                 <ProductPlateVisual product={lead} lang={lang} className="w-full h-full" />
               )}
               {leadSnap.savingsPct > 0 && (
-                <span className="absolute top-3.5 left-3.5 px-2.5 py-1 rounded-md bg-white/95 text-[#9A4A24] text-[11px] font-bold font-mono-tabular shadow-xs">
+                <span className="absolute top-3.5 left-3.5 px-2.5 py-1 rounded-md bg-[#FEF6EC] border border-[#F5D5AD] text-[#B45309] text-[11px] font-bold font-mono-tabular shadow-xs">
                   {formatNumber(leadSnap.savingsPct, lang)}% {isBn ? 'ছাড়' : 'OFF'}
                 </span>
               )}
             </AppLink>
 
             <div className="p-6 pb-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2 text-xs text-zinc-600">
-                <span className="font-semibold text-[#9A4A24]">
+              <div className="flex items-center justify-between gap-2 text-xs text-[#52525B]">
+                <span className="font-semibold text-[#14532D]">
                   {isBn ? lead.categoryBn : lead.categoryEn}
                 </span>
-                <span className="text-zinc-500">
+                <span className="text-[#71717A]">
                   {localizeSellerName(lead.sellerName, undefined, lang)}
                 </span>
               </div>
@@ -348,31 +348,31 @@ export function HomeFeaturedSection({
               <AppLink
                 to={{ kind: 'product', slug: lead.slug }}
                 onNavigate={onNavigate}
-                className="block font-editorial text-xl font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug transition-colors"
+                className="block font-editorial text-xl font-bold text-[#18181B] group-hover:text-[#14532D] leading-snug transition-colors"
               >
                 {leadTitle}
               </AppLink>
 
-              <p className="text-xs sm:text-[13px] text-zinc-600 leading-relaxed line-clamp-2">
+              <p className="text-xs sm:text-[13px] text-[#52525B] leading-relaxed line-clamp-2">
                 {leadSubtitle}
               </p>
             </div>
           </div>
 
-          <div className="px-6 pb-6 pt-3 border-t border-[#E6DCC8]/70 space-y-3.5">
+          <div className="px-6 pb-6 pt-3 border-t border-[#E5E4DF] space-y-3.5">
             <div className="flex items-baseline justify-between gap-2">
               <div className="flex items-baseline gap-2">
-                <span className="font-mono-tabular text-2xl font-bold text-zinc-950">
+                <span className="font-mono-tabular text-2xl font-bold text-[#14532D]">
                   {formatBdtPrice(leadSnap.displayPrice, lang)}
                 </span>
                 {leadSnap.originalPrice && (
-                  <span className="font-mono-tabular text-xs text-zinc-400 line-through">
+                  <span className="font-mono-tabular text-xs text-[#71717A] line-through">
                     {formatBdtPrice(leadSnap.originalPrice, lang)}
                   </span>
                 )}
               </div>
               {leadSnap.hasVariants && (
-                <span className="text-xs text-zinc-500 font-mono-tabular">
+                <span className="text-xs text-[#71717A] font-mono-tabular">
                   {formatNumber(leadSnap.variantCount, lang)}{' '}
                   {isBn ? 'টি ভ্যারিয়েশন' : 'options'}
                 </span>
@@ -400,13 +400,13 @@ export function HomeFeaturedSection({
             return (
               <article
                 key={item.id}
-                className="bg-white border border-zinc-200/85 hover:border-zinc-400 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_10px_28px_rgba(15,23,42,0.06)] group"
+                className="bg-white border border-[#E5E4DF] hover:border-[#14532D]/40 rounded-2xl p-4 sm:p-5 flex flex-col justify-between gap-4 transition-all duration-150 hover:-translate-y-0.5 hover:shadow-[0_10px_24px_rgba(20,83,45,0.06)] group"
               >
                 <div className="flex items-start gap-4">
                   <AppLink
                     to={{ kind: 'product', slug: item.slug }}
                     onNavigate={onNavigate}
-                    className="w-[116px] h-[132px] rounded-xl bg-zinc-100 overflow-hidden shrink-0 border border-zinc-200/70"
+                    className="w-[116px] h-[132px] rounded-xl bg-[#F3F2EE] overflow-hidden shrink-0 border border-[#E5E4DF]"
                   >
                     {item.imageUrl ? (
                       <img
@@ -421,27 +421,27 @@ export function HomeFeaturedSection({
                   </AppLink>
 
                   <div className="min-w-0 flex-1 space-y-1.5">
-                    <p className="text-[11px] font-semibold text-[#9A4A24] truncate">
+                    <p className="text-[11px] font-semibold text-[#14532D] truncate">
                       {isBn ? item.categoryBn : item.categoryEn}
                     </p>
                     <AppLink
                       to={{ kind: 'product', slug: item.slug }}
                       onNavigate={onNavigate}
-                      className="block font-editorial text-[15px] font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug line-clamp-2 transition-colors"
+                      className="block font-editorial text-[15px] font-bold text-[#18181B] group-hover:text-[#14532D] leading-snug line-clamp-2 transition-colors"
                     >
                       {title}
                     </AppLink>
                     {subtitle && (
-                      <p className="text-[11.5px] text-zinc-500 leading-relaxed line-clamp-2">
+                      <p className="text-[11.5px] text-[#52525B] leading-relaxed line-clamp-2">
                         {subtitle}
                       </p>
                     )}
                     <div className="flex flex-wrap items-baseline gap-1.5 pt-1">
-                      <span className="font-mono-tabular text-base font-bold text-zinc-950">
+                      <span className="font-mono-tabular text-base font-bold text-[#14532D]">
                         {formatBdtPrice(snap.displayPrice, lang)}
                       </span>
                       {snap.originalPrice && (
-                        <span className="font-mono-tabular text-[11px] text-zinc-400 line-through">
+                        <span className="font-mono-tabular text-[11px] text-[#71717A] line-through">
                           {formatBdtPrice(snap.originalPrice, lang)}
                         </span>
                       )}
@@ -529,13 +529,13 @@ export function HomeNewArrivalsSection({
   return (
     <section
       aria-label={isBn ? 'নতুন আগত প্রোডাক্ট' : 'New Arrivals'}
-      className={`bg-[#14202B] text-white ${
-        isMobile ? 'rounded-[24px] p-4 space-y-4' : 'rounded-[28px] p-7 lg:p-8 space-y-6'
+      className={`bg-[#14532D] text-white ${
+        isMobile ? 'rounded-2xl p-4 space-y-4' : 'rounded-2xl p-7 lg:p-8 space-y-6'
       }`}
     >
-      <div className="flex items-end justify-between gap-4 border-b border-white/12 pb-4">
+      <div className="flex items-end justify-between gap-4 border-b border-white/15 pb-4">
         <div>
-          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#E6B89C]">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-[#FDE68A]">
             {isBn ? 'সদ্য সংযোজিত কালেকশন' : 'Freshly Added'}
           </p>
           <h2
@@ -614,8 +614,8 @@ export function HomeNewArrivalsSection({
                 </AppLink>
 
                 <div className="p-3.5 pb-2 space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-500 min-w-0">
-                    <span className="px-1.5 py-0.5 rounded bg-[#14202B] text-[#F2D5BE] text-[9.5px] font-bold tracking-wide uppercase shrink-0">
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#52525B] min-w-0">
+                    <span className="px-1.5 py-0.5 rounded bg-[#14532D] text-[#FDE68A] text-[9.5px] font-bold tracking-wide uppercase shrink-0">
                       {isBn ? 'নতুন' : 'New'}
                     </span>
                     <span className="truncate">
@@ -626,7 +626,7 @@ export function HomeNewArrivalsSection({
                   <AppLink
                     to={{ kind: 'product', slug: item.slug }}
                     onNavigate={onNavigate}
-                    className="block text-[14px] font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug line-clamp-2 min-h-[2.45rem]"
+                    className="block text-[14px] font-bold text-[#18181B] group-hover:text-[#14532D] leading-snug line-clamp-2 min-h-[2.45rem]"
                   >
                     {title}
                   </AppLink>
@@ -942,7 +942,7 @@ export function HomeMainCategorySections({
                           <AppLink
                             to={{ kind: 'product', slug: book.slug }}
                             onNavigate={onNavigate}
-                            className="block font-editorial text-[15px] font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug line-clamp-2"
+                            className="block font-editorial text-[15px] font-bold text-zinc-900 group-hover:text-[#14532D] leading-snug line-clamp-2"
                           >
                             {bookTitle}
                           </AppLink>
@@ -989,11 +989,11 @@ export function HomeMainCategorySections({
             <section
               key={section.slug}
               aria-label={title}
-              className="bg-white border border-zinc-200/90 rounded-[24px] overflow-hidden shadow-[0_1px_3px_rgba(15,23,42,0.03)]"
+              className="bg-white border border-[#E5E4DF] rounded-2xl overflow-hidden shadow-[0_1px_3px_rgba(24,24,27,0.03)]"
             >
-              <div className="bg-[#F8FAFC] border-b border-zinc-200/80 px-5 sm:px-6 py-4 flex items-center justify-between gap-4">
+              <div className="bg-[#FAFAF8] border-b border-[#E5E4DF] px-5 sm:px-6 py-4 flex items-center justify-between gap-4">
                 <div className="flex items-center gap-3 min-w-0">
-                  <span className="w-9 h-9 rounded-xl bg-[#1C2E3F] text-white flex items-center justify-center shrink-0">
+                  <span className="w-9 h-9 rounded-xl bg-[#14532D] text-white flex items-center justify-center shrink-0">
                     <FileText className="w-4 h-4" aria-hidden="true" />
                   </span>
                   <div className="min-w-0">
@@ -1144,7 +1144,7 @@ export function HomeMainCategorySections({
                   return (
                     <article
                       key={item.id}
-                      className="bg-white border border-zinc-200/85 border-l-4 border-l-[#1C2E3F] rounded-2xl p-5 flex flex-col sm:flex-row gap-4 justify-between transition-all hover:shadow-[0_10px_26px_rgba(15,23,42,0.06)] group"
+                      className="bg-white border border-zinc-200/85 border-l-4 border-l-[#14532D] rounded-2xl p-5 flex flex-col sm:flex-row gap-4 justify-between transition-all hover:shadow-[0_10px_26px_rgba(15,23,42,0.06)] group"
                     >
                       <AppLink
                         to={{ kind: 'product', slug: item.slug }}
@@ -1168,7 +1168,7 @@ export function HomeMainCategorySections({
                           <AppLink
                             to={{ kind: 'product', slug: item.slug }}
                             onNavigate={onNavigate}
-                            className="block font-editorial text-base font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug line-clamp-2"
+                            className="block font-editorial text-base font-bold text-zinc-900 group-hover:text-[#14532D] leading-snug line-clamp-2"
                           >
                             {itemTitle}
                           </AppLink>
@@ -1254,7 +1254,7 @@ export function HomeMainCategorySections({
                   <AppLink
                     to={{ kind: 'product', slug: item.slug }}
                     onNavigate={onNavigate}
-                    className="block font-editorial text-2xl sm:text-[26px] font-bold text-zinc-900 hover:text-[#1C2E3F] leading-snug"
+                    className="block font-editorial text-2xl sm:text-[26px] font-bold text-zinc-900 hover:text-[#14532D] leading-snug"
                   >
                     {itemTitle}
                   </AppLink>

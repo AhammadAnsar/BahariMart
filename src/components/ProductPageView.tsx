@@ -27,6 +27,7 @@ import {
   Tag,
   Truck,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import {
   calculateDeliveryFee,
@@ -54,8 +55,11 @@ import {
   localizeLocationText,
   localizeSellerName,
 } from '../shared/localeFormat';
+import { buildStructuredSpecs } from '../shared/categorySchemas';
+import { recordRecentlyViewedId } from '../shared/recentlyViewed';
 import { AppLink } from './AppLink';
 import { CommerceCtaButton } from './CommerceCtaButton';
+import { useDeliveryLocation } from './DeliveryLocationContext';
 import { LookInsideReaderModal } from './LookInsideReaderModal';
 import { MobileProductTile } from './MobileProductTile';
 import { ProductCard } from './ProductCard';
@@ -143,6 +147,7 @@ export function ProductPageView({
   publicStudio,
 }: ProductPageViewProps) {
   const { isWishlisted, toggleWishlist } = useWishlist();
+  const deliveryLocation = useDeliveryLocation();
   const product = useMemo(
     () => allProducts.find((p) => p.slug === slug || p.id === slug) || null,
     [allProducts, slug]
@@ -151,11 +156,16 @@ export function ProductPageView({
   const [selectedVariantId, setSelectedVariantId] = useState<string>('');
   const [quantity, setQuantity] = useState(1);
   const [activeThumbIdx, setActiveThumbIdx] = useState(0);
-  const [selectedDivision, setSelectedDivision] = useState<BangladeshDivision>('Dhaka Metro');
+  const selectedDivision = deliveryLocation.division;
+  const setSelectedDivision = deliveryLocation.setDivision;
   const [activeTab, setActiveTab] = useState<DetailTab>('specification');
+  const [pimDetail, setPimDetail] = useState<Awaited<ReturnType<typeof api.getProductPim>> | null>(
+    null
+  );
   const wishlisted = product ? isWishlisted(product.id) : false;
   const [copiedLink, setCopiedLink] = useState(false);
   const [lookInsideOpen, setLookInsideOpen] = useState(false);
+  const [zoomOpen, setZoomOpen] = useState(false);
   const [sizeGuide, setSizeGuide] = useState<SizeGuideRecord | null>(null);
   const [sizeGuideOpen, setSizeGuideOpen] = useState(false);
 
@@ -175,7 +185,17 @@ export function ProductPageView({
   const [bundleOffers, setBundleOffers] = useState<import('../shared/fraudRisk').BundleOfferRecord[]>([]);
 
   useEffect(() => {
+    if (!zoomOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setZoomOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [zoomOpen]);
+
+  useEffect(() => {
     if (product?.variants[0]) {
+      recordRecentlyViewedId(product.id);
       setSelectedVariantId(product.variants[0].id);
       setQuantity(1);
       setActiveThumbIdx(0);
@@ -188,6 +208,7 @@ export function ProductPageView({
       setQuestionNotice(null);
       setReviewFormOpen(false);
       setLookInsideOpen(false);
+      setZoomOpen(false);
     }
   }, [product?.id]);
 
@@ -242,10 +263,19 @@ export function ProductPageView({
         // Optional bundle offers strip
       });
 
+    api
+      .getProductPim(product.slug)
+      .then((res) => {
+        if (!cancelled) setPimDetail(res);
+      })
+      .catch(() => {
+        if (!cancelled) setPimDetail(null);
+      });
+
     return () => {
       cancelled = true;
     };
-  }, [product?.id]);
+  }, [product?.id, product?.slug]);
 
   const sellerById = useMemo(() => {
     const map = new Map<string, PublicSellerItem>();
@@ -596,129 +626,7 @@ export function ProductPageView({
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
-  const specRows: Array<{ label: string; value: string }> =
-    isBook && product.bookMeta
-      ? [
-          {
-            label: lang === 'bn' ? 'বইয়ের নাম' : 'Title',
-            value: lang === 'bn' ? product.titleBn : product.titleEn,
-          },
-          {
-            label: lang === 'bn' ? 'লেখক' : 'Author',
-            value: lang === 'bn' ? product.bookMeta.authorNameBn : product.bookMeta.authorName,
-          },
-          {
-            label: lang === 'bn' ? 'প্রকাশনী' : 'Publisher',
-            value:
-              lang === 'bn' ? product.bookMeta.publisherNameBn : product.bookMeta.publisherName,
-          },
-          { label: lang === 'bn' ? 'আইএসবিএন' : 'ISBN', value: localizeDigits(product.bookMeta.isbn, lang) },
-          { label: lang === 'bn' ? 'পৃষ্ঠা সংখ্যা' : 'Pages', value: formatNumber(product.bookMeta.pages, lang) },
-          { label: lang === 'bn' ? 'সংস্করণ' : 'Edition', value: localizeDigits(product.bookMeta.edition, lang) },
-          { label: lang === 'bn' ? 'ভাষা' : 'Language', value: product.bookMeta.language },
-          {
-            label: lang === 'bn' ? 'ফরম্যাট' : 'Format',
-            value: isDigitalFulfillment
-              ? lang === 'bn'
-                ? 'ই-বুক (পিডিএফ ও ইপাব)'
-                : 'E-Book (PDF + EPUB)'
-              : product.bookMeta.binding === 'hardcover'
-                ? lang === 'bn'
-                  ? 'হার্ডকভার'
-                  : 'Hardcover'
-                : lang === 'bn'
-                  ? 'পেপারব্যাক'
-                  : 'Paperback',
-          },
-          {
-            label: lang === 'bn' ? 'বিক্রেতা' : 'Seller',
-            value: localizeSellerName(product.sellerName, sellerObj?.storeNameBn, lang),
-          },
-        ]
-      : isDigitalProduct && product.digitalMeta
-        ? [
-            {
-              label: lang === 'bn' ? 'পণ্যের নাম' : 'Title',
-              value: lang === 'bn' ? product.titleBn : product.titleEn,
-            },
-            {
-              label: lang === 'bn' ? 'ফাইল ফরম্যাট' : 'File Format',
-              value: localizeFileFormat(product.digitalMeta.fileFormat, lang),
-            },
-            {
-              label: lang === 'bn' ? 'ফাইল সাইজ' : 'File Size',
-              value: localizeFileSizeMb(product.digitalMeta.fileSizeMb, lang),
-            },
-            { label: lang === 'bn' ? 'ভার্সন' : 'Version', value: localizeDigits(product.digitalMeta.version, lang) },
-            {
-              label: lang === 'bn' ? 'কম্প্যাটিবিলিটি' : 'Compatibility',
-              value: localizeDigits(product.digitalMeta.compatibility, lang),
-            },
-            {
-              label: lang === 'bn' ? 'লাইসেন্স' : 'License',
-              value: localizeDigits(product.digitalMeta.licenseType, lang),
-            },
-            {
-              label: lang === 'bn' ? 'ডেলিভারি' : 'Delivery',
-              value:
-                lang === 'bn'
-                  ? 'তাৎক্ষণিক ডাউনলোড · ৳০ শিপিং'
-                  : 'Instant Download · ৳0 Shipping',
-            },
-            {
-              label: lang === 'bn' ? 'প্রকাশক' : 'Seller',
-              value: localizeSellerName(product.sellerName, sellerObj?.storeNameBn, lang),
-            },
-          ]
-        : [
-            {
-              label: lang === 'bn' ? 'পণ্যের নাম' : 'Product',
-              value: lang === 'bn' ? product.titleBn : product.titleEn,
-            },
-            {
-              label: lang === 'bn' ? 'বিক্রেতা' : 'Seller',
-              value: localizeSellerName(product.sellerName, sellerObj?.storeNameBn, lang),
-            },
-            {
-              label: lang === 'bn' ? 'বিভাগ' : 'Category',
-              value: lang === 'bn' ? product.categoryBn : product.categoryEn,
-            },
-            { label: lang === 'bn' ? 'এসকেইউ' : 'SKU', value: activeVariant?.sku ?? 'N/A' },
-            {
-              label: lang === 'bn' ? 'ভ্যারিয়েন্ট' : 'Variant',
-              value: activeVariant
-                ? lang === 'bn'
-                  ? activeVariant.labelBn
-                  : activeVariant.labelEn
-                : lang === 'bn'
-                  ? 'স্ট্যান্ডার্ড'
-                  : 'Standard',
-            },
-            {
-              label: lang === 'bn' ? 'ওজন' : 'Weight',
-              value:
-                activeVariant && activeVariant.weightGrams > 0
-                  ? lang === 'bn'
-                    ? `${formatNumber(activeVariant.weightGrams, 'bn')} গ্রাম`
-                    : `${formatNumber(activeVariant.weightGrams, 'en')} g`
-                  : lang === 'bn'
-                    ? 'স্ট্যান্ডার্ড'
-                    : 'Standard',
-            },
-            {
-              label: lang === 'bn' ? 'উৎস' : 'Origin',
-              value: lang === 'bn' ? product.originBn : product.originEn,
-            },
-            {
-              label: lang === 'bn' ? 'রিটার্ন নীতি' : 'Returns',
-              value:
-                product.physicalMeta?.warrantyText
-                  ? localizeDigits(product.physicalMeta.warrantyText, lang)
-                  : lang === 'bn'
-                    ? '৭ দিনের হ্যাপি রিটার্ন'
-                    : '7-Day Happy Return',
-            },
-          ];
+  const specRows = buildStructuredSpecs(product, activeVariant, lang, sellerObj?.storeNameBn);
 
   const liveOffer = offers.find(
     (o) =>
@@ -740,7 +648,7 @@ export function ProductPageView({
   ];
 
   return (
-    <main className="pb-40 md:pb-16 bg-[#FAF8F3] min-h-screen">
+    <main className="pb-24 md:pb-16 bg-[#FAFAF8] min-h-screen">
 
       {/* Compact In-Flow Mobile Sub-Bar (Back | Save + Share) beneath the main Mobile Header */}
       <div className="md:hidden px-4 pt-2.5 pb-1 flex items-center justify-between gap-2">
@@ -753,7 +661,7 @@ export function ProductPageView({
               onNavigate({ kind: 'shop' });
             }
           }}
-          className="inline-flex items-center gap-1 text-xs font-semibold text-zinc-700 hover:text-zinc-950 py-1 cursor-pointer"
+          className="inline-flex items-center gap-1 text-xs font-semibold text-[#52525B] hover:text-[#18181B] py-1 cursor-pointer"
         >
           <ChevronLeft className="w-4 h-4" aria-hidden="true" />
           <span>{lang === 'bn' ? 'পেছনে যান' : 'Back'}</span>
@@ -765,11 +673,11 @@ export function ProductPageView({
             onClick={() => toggleWishlist(product.id)}
             aria-pressed={wishlisted}
             aria-label={wishlisted ? (lang === 'bn' ? 'পছন্দ থেকে সরান' : 'Remove from saved') : (lang === 'bn' ? 'পছন্দে রাখুন' : 'Save product')}
-            className="w-8 h-8 rounded-full bg-white border border-zinc-200/80 shadow-2xs inline-flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+            className="w-8 h-8 rounded-full bg-white border border-[#E5E4DF] shadow-2xs inline-flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
           >
             <Heart
               className={`w-4 h-4 ${
-                wishlisted ? 'text-[#B45324] fill-[#B45324]' : 'text-zinc-700'
+                wishlisted ? 'text-[#B45309] fill-[#B45309]' : 'text-[#52525B]'
               }`}
               aria-hidden="true"
             />
@@ -779,10 +687,10 @@ export function ProductPageView({
             type="button"
             onClick={handleCopyShareUrl}
             aria-label={copiedLink ? (lang === 'bn' ? 'লিংক কপি হয়েছে' : 'Link copied') : (lang === 'bn' ? 'শেয়ার করুন' : 'Share')}
-            className="w-8 h-8 rounded-full bg-white border border-zinc-200/80 shadow-2xs text-zinc-700 inline-flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+            className="w-8 h-8 rounded-full bg-white border border-[#E5E4DF] shadow-2xs text-[#52525B] inline-flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
           >
             {copiedLink ? (
-              <Check className="w-4 h-4 text-emerald-600" aria-hidden="true" />
+              <Check className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
             ) : (
               <Share2 className="w-4 h-4" aria-hidden="true" />
             )}
@@ -836,10 +744,10 @@ export function ProductPageView({
         </nav>
 
         {/* SECTION 1: Main Product Showcase */}
-        <section className="md:bg-white md:border md:border-zinc-200/80 md:rounded-2xl md:overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-5 md:gap-0">
+        <section className="md:bg-white md:border md:border-[#E5E4DF] md:rounded-2xl md:overflow-hidden grid grid-cols-1 lg:grid-cols-12 gap-5 md:gap-0">
           {/* Column 1: Gallery + Look Inside + Save/Share */}
-          <div className="lg:col-span-4 md:p-6 md:border-b lg:border-b-0 lg:border-r md:border-zinc-200/80 flex flex-col justify-between gap-4">
-            {/* MOBILE ASCENDA SIDE-THUMBNAIL GALLERY (< md) */}
+          <div className="lg:col-span-4 md:p-6 md:border-b lg:border-b-0 lg:border-r md:border-[#E5E4DF] flex flex-col justify-between gap-4">
+            {/* MOBILE SIDE-THUMBNAIL GALLERY (< md) */}
             <div className="md:hidden space-y-3">
               <div className="flex items-stretch gap-2.5">
                 <div className="w-[62px] flex flex-col gap-2 shrink-0">
@@ -851,9 +759,9 @@ export function ProductPageView({
                         type="button"
                         onClick={() => setActiveThumbIdx(idx)}
                         aria-label={thumb.label}
-                        className={`aspect-square w-full rounded-[14px] overflow-hidden bg-[#ECEAE2] border-2 transition-all cursor-pointer ${
+                        className={`aspect-square w-full rounded-xl overflow-hidden bg-[#F3F2EE] border-2 transition-all cursor-pointer ${
                           selected
-                            ? 'border-[#1C2E3F] ring-2 ring-[#1C2E3F]/15'
+                            ? 'border-[#14532D] ring-2 ring-[#14532D]/15'
                             : 'border-transparent opacity-80'
                         }`}
                       >
@@ -865,13 +773,20 @@ export function ProductPageView({
                   })}
                 </div>
 
-                <div className="relative flex-1 aspect-[4/4.6] rounded-[24px] overflow-hidden bg-[#ECEAE2]">
-                  <div
-                    className={`w-full h-full transition-transform duration-300 ${galleryViews[activeThumbIdx].scaleClass}`}
+                <div className="relative flex-1 aspect-[4/4.6] rounded-2xl overflow-hidden bg-[#F3F2EE] border border-[#E5E4DF]/70">
+                  <button
+                    type="button"
+                    onClick={() => setZoomOpen(true)}
+                    aria-label={lang === 'bn' ? 'ছবি বড় করে দেখুন' : 'Zoom product image'}
+                    className="block w-full h-full cursor-zoom-in"
                   >
-                    <ProductPlateVisual product={product} lang={lang} />
-                  </div>
-                  <span className="absolute bottom-3 right-3 px-2.5 py-1 rounded-full bg-white/95 text-zinc-900 text-[11px] font-bold font-mono-tabular shadow-xs">
+                    <div
+                      className={`w-full h-full transition-transform duration-300 ${galleryViews[activeThumbIdx].scaleClass}`}
+                    >
+                      <ProductPlateVisual product={product} lang={lang} />
+                    </div>
+                  </button>
+                  <span className="pointer-events-none absolute bottom-3 right-3 px-2.5 py-1 rounded-full bg-white/95 text-[#18181B] text-[11px] font-bold font-mono-tabular shadow-2xs">
                     {formatNumber(activeThumbIdx + 1, lang)} / {formatNumber(galleryViews.length, lang)}
                   </span>
                 </div>
@@ -881,9 +796,9 @@ export function ProductPageView({
                 <button
                   type="button"
                   onClick={() => setLookInsideOpen(true)}
-                  className="w-full h-11 px-4 bg-white border border-zinc-200/90 text-zinc-900 text-xs font-semibold rounded-full inline-flex items-center justify-center gap-2 shadow-2xs cursor-pointer"
+                  className="w-full h-11 px-4 bg-white border border-[#E5E4DF] text-[#18181B] text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-2 shadow-2xs cursor-pointer"
                 >
-                  <BookOpen className="w-4 h-4 shrink-0 text-[#1C2E3F]" aria-hidden="true" />
+                  <BookOpen className="w-4 h-4 shrink-0 text-[#14532D]" aria-hidden="true" />
                   <span>
                     {lang === 'bn'
                       ? `একটু পড়ে দেখুন (${formatNumber(product.bookMeta?.previewPages.length ?? 0, 'bn')} পৃষ্ঠা)`
@@ -896,27 +811,42 @@ export function ProductPageView({
             {/* DESKTOP GALLERY (>= md) */}
             <div className="hidden md:block space-y-3">
               <div
-                className={`relative w-full bg-zinc-50 border border-zinc-200/70 rounded-xl overflow-hidden ${
+                className={`relative group w-full bg-[#F3F2EE] border border-[#E5E4DF] rounded-xl overflow-hidden ${
                   isBook ? 'aspect-[3/4] max-w-[290px] mx-auto' : 'aspect-square'
                 }`}
               >
-                <div
-                  className={`w-full h-full transition-transform duration-300 ${galleryViews[activeThumbIdx].scaleClass}`}
+                <button
+                  type="button"
+                  onClick={() => setZoomOpen(true)}
+                  aria-label={lang === 'bn' ? 'ছবি বড় করে দেখুন' : 'Zoom product image'}
+                  className="block w-full h-full cursor-zoom-in"
                 >
-                  <ProductPlateVisual product={product} lang={lang} />
-                </div>
+                  <div
+                    className={`w-full h-full transition-transform duration-300 ${galleryViews[activeThumbIdx].scaleClass}`}
+                  >
+                    <ProductPlateVisual product={product} lang={lang} />
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setZoomOpen(true)}
+                  aria-label={lang === 'bn' ? 'জুম করুন' : 'Zoom image'}
+                  className="absolute bottom-2.5 right-2.5 w-8 h-8 rounded-lg bg-white/95 border border-[#E5E4DF] text-[#18181B] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 transition-opacity shadow-xs cursor-pointer"
+                >
+                  <ZoomIn className="w-4 h-4" aria-hidden="true" />
+                </button>
                 {discountPct && product.imageUrl && (
-                  <span className="absolute top-3 left-3 px-2 py-0.5 bg-zinc-900 text-white text-xs font-semibold font-mono-tabular rounded-md">
+                  <span className="pointer-events-none absolute top-3 left-3 px-2 py-0.5 bg-[#FEF6EC] border border-[#F5D5AD] text-[#9A4206] text-xs font-bold font-mono-tabular rounded-md">
                     -{formatPercent(discountPct, lang)}
                   </span>
                 )}
                 {isDigitalProduct && product.digitalMeta && product.imageUrl && (
-                  <span className="absolute top-3 right-3 px-2 py-0.5 bg-zinc-900/85 text-white text-[10px] font-mono-tabular font-semibold rounded-md">
+                  <span className="pointer-events-none absolute top-3 right-3 px-2 py-0.5 bg-[#14532D]/90 text-white text-[10px] font-mono-tabular font-semibold rounded-md">
                     {localizeFileFormat(product.digitalMeta.fileFormat, lang)}
                   </span>
                 )}
                 {activeThumbIdx > 0 && (
-                  <span className="absolute bottom-2.5 left-2.5 right-2.5 px-2.5 py-1 bg-zinc-900/80 text-white text-[11px] rounded-md truncate">
+                  <span className="pointer-events-none absolute bottom-2.5 left-2.5 right-12 px-2.5 py-1 bg-[#18181B]/80 text-white text-[11px] rounded-md truncate">
                     {galleryViews[activeThumbIdx].label}: {galleryViews[activeThumbIdx].caption}
                   </span>
                 )}
@@ -926,7 +856,7 @@ export function ProductPageView({
                 <button
                   type="button"
                   onClick={() => setLookInsideOpen(true)}
-                  className="w-full py-2.5 px-4 bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200 text-zinc-900 text-xs sm:text-sm font-semibold rounded-xl inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  className="w-full py-2.5 px-4 bg-[#EDF5F0] hover:bg-[#DCECE2] border border-[#C5DFCF] text-[#14532D] text-xs sm:text-sm font-semibold rounded-lg inline-flex items-center justify-center gap-2 transition-colors cursor-pointer"
                 >
                   <BookOpen className="w-4 h-4 shrink-0" aria-hidden="true" />
                   <span>
@@ -948,16 +878,16 @@ export function ProductPageView({
                       aria-label={thumb.label}
                       className={`p-1 rounded-lg border text-center transition-colors cursor-pointer ${
                         selected
-                          ? 'border-zinc-900 bg-zinc-100'
-                          : 'border-zinc-200 bg-white hover:border-zinc-400'
+                          ? 'border-[#14532D] bg-[#EDF5F0]'
+                          : 'border-[#E5E4DF] bg-white hover:border-[#14532D]/50'
                       }`}
                     >
-                      <div className="aspect-square w-full overflow-hidden rounded bg-zinc-50">
+                      <div className="aspect-square w-full overflow-hidden rounded bg-[#F3F2EE]">
                         <div className={`w-full h-full ${thumb.scaleClass}`}>
                           <ProductPlateVisual product={product} lang={lang} />
                         </div>
                       </div>
-                      <span className="block mt-1 text-[10px] font-medium text-zinc-600 truncate">
+                      <span className="block mt-1 text-[10px] font-medium text-[#52525B] truncate">
                         {thumb.label}
                       </span>
                     </button>
@@ -966,16 +896,16 @@ export function ProductPageView({
               </div>
             </div>
 
-            <div className="hidden md:flex pt-3 border-t border-zinc-100 items-center justify-between gap-2 text-xs">
+            <div className="hidden md:flex pt-3 border-t border-[#E5E4DF]/70 items-center justify-between gap-2 text-xs">
               <button
                 type="button"
                 onClick={() => toggleWishlist(product.id)}
                 className={`inline-flex items-center gap-1.5 font-medium transition-colors cursor-pointer ${
-                  wishlisted ? 'text-[#B45324]' : 'text-zinc-500 hover:text-zinc-900'
+                  wishlisted ? 'text-[#B45309]' : 'text-[#52525B] hover:text-[#18181B]'
                 }`}
               >
                 <Heart
-                  className={`w-4 h-4 ${wishlisted ? 'fill-[#B45324]' : ''}`}
+                  className={`w-4 h-4 ${wishlisted ? 'fill-[#B45309]' : ''}`}
                   aria-hidden="true"
                 />
                 <span>
@@ -992,7 +922,7 @@ export function ProductPageView({
               <button
                 type="button"
                 onClick={handleCopyShareUrl}
-                className="inline-flex items-center gap-1.5 font-medium text-zinc-500 hover:text-zinc-900 transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 font-medium text-[#52525B] hover:text-[#18181B] transition-colors cursor-pointer"
               >
                 <Share2 className="w-4 h-4" aria-hidden="true" />
                 <span>
@@ -1129,19 +1059,19 @@ export function ProductPageView({
                 </button>
               </div>
 
-              {/* Price Block (HelloSquare Orange Price + Green Save Badge) */}
+              {/* Price Block (BahariMart Forest Green + Warm Amber Save Badge) */}
               <div className="space-y-1.5">
                 <div className="flex flex-wrap items-center gap-2.5 tabular-nums">
-                  <span className="text-[28px] sm:text-[2rem] font-extrabold font-mono-tabular text-[#F2852A]">
+                  <span className="text-[28px] sm:text-[2rem] font-extrabold font-mono-tabular text-[#14532D]">
                     {formatCurrencyBdt(unitPrice, lang)}
                   </span>
                   {compareAt && compareAt > unitPrice && (
-                    <span className="text-base text-[#8A8A8A] line-through font-mono-tabular">
+                    <span className="text-base text-[#71717A] line-through font-mono-tabular">
                       {formatCurrencyBdt(compareAt, lang)}
                     </span>
                   )}
                   {discountPct && (
-                    <span className="px-2.5 py-0.5 rounded-[3px] bg-[#32B97E] text-white text-[11px] font-bold font-mono-tabular">
+                    <span className="px-2.5 py-0.5 rounded-md bg-[#FEF6EC] border border-[#F5D5AD] text-[#9A4206] text-[11px] font-bold font-mono-tabular">
                       {lang === 'bn'
                         ? `সাশ্রয় ${formatPercent(discountPct, 'bn')}`
                         : `Save ${formatPercent(discountPct, 'en')}`}
@@ -1149,7 +1079,7 @@ export function ProductPageView({
                   )}
                 </div>
                 {savingsBdt > 0 && discountPct && (
-                  <p className="text-xs font-medium text-[#20A564] font-mono-tabular">
+                  <p className="text-xs font-medium text-[#15803D] font-mono-tabular">
                     {lang === 'bn'
                       ? `আপনি সাশ্রয় করছেন ${formatCurrencyBdt(savingsBdt, 'bn')}`
                       : `You save ${formatCurrencyBdt(savingsBdt, 'en')} on this item`}
@@ -1337,10 +1267,10 @@ export function ProductPageView({
                           key={v.id}
                           type="button"
                           onClick={() => setSelectedVariantId(v.id)}
-                          className={`px-3.5 py-2 text-xs font-semibold rounded-[4px] border transition-colors cursor-pointer ${
+                          className={`px-3.5 py-2 text-xs font-semibold rounded-lg border transition-colors cursor-pointer ${
                             selected
-                              ? 'border-[#F2852A] bg-[#FEF3E8] text-[#D96F17]'
-                              : 'border-[#DFDDD6] bg-white text-[#232930] hover:border-[#F2852A]'
+                              ? 'border-[#14532D] bg-[#EDF5F0] text-[#14532D]'
+                              : 'border-[#E5E4DF] bg-white text-[#18181B] hover:border-[#14532D]/60'
                           }`}
                         >
                           {lang === 'bn' ? v.labelBn : v.labelEn} —{' '}
@@ -1352,70 +1282,70 @@ export function ProductPageView({
                 </div>
               )}
 
-              {/* Quantity Stepper (Ascenda pill stepper with circular dark + button on mobile) */}
+              {/* Quantity Stepper */}
               {isDigitalFulfillment ? (
-                <div className="flex items-center justify-between gap-3 pt-1 text-xs text-zinc-500">
+                <div className="flex items-center justify-between gap-3 pt-1 text-xs text-[#71717A]">
                   <span>
                     {lang === 'bn' ? '১টি ডিজিটাল লাইসেন্স' : '1 Digital License'}
                   </span>
-                  <span className="font-semibold text-zinc-900 font-mono-tabular shrink-0">
+                  <span className="font-semibold text-[#18181B] font-mono-tabular shrink-0">
                     {formatCurrencyBdt(lineSubtotal, lang)}
                   </span>
                 </div>
               ) : (
                 <div className="flex items-center justify-between md:justify-start gap-4 pt-1">
-                  <span className="text-sm md:text-xs font-semibold text-zinc-800 md:text-zinc-700">
+                  <span className="text-sm md:text-xs font-semibold text-[#18181B] md:text-[#52525B]">
                     {lang === 'bn' ? 'পরিমাণ' : 'Quantity'}
                   </span>
-                  <div className="inline-flex items-center p-1 md:p-0 rounded-full md:rounded-lg bg-[#EAE8E0] md:bg-white md:border md:border-zinc-200 gap-1 md:gap-0">
+                  <div className="inline-flex items-center p-1 md:p-0 rounded-full md:rounded-lg bg-[#F3F2EE] md:bg-white md:border md:border-[#E5E4DF] gap-1 md:gap-0">
                     <button
                       type="button"
                       aria-label="Decrease quantity"
                       onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-                      className="w-8 h-8 md:w-9 md:h-9 rounded-full md:rounded-none text-base md:text-sm font-semibold text-zinc-700 md:text-zinc-900 hover:bg-white/80 md:hover:bg-zinc-100 inline-flex items-center justify-center cursor-pointer"
+                      className="w-8 h-8 md:w-9 md:h-9 rounded-full md:rounded-none text-base md:text-sm font-semibold text-[#52525B] md:text-[#18181B] hover:bg-white/80 md:hover:bg-[#F3F2EE] inline-flex items-center justify-center cursor-pointer"
                     >
                       −
                     </button>
-                    <span className="w-8 md:w-10 text-center text-sm font-bold md:font-semibold font-mono-tabular text-zinc-900">
+                    <span className="w-8 md:w-10 text-center text-sm font-bold md:font-semibold font-mono-tabular text-[#18181B]">
                       {formatNumber(quantity, lang)}
                     </span>
                     <button
                       type="button"
                       aria-label="Increase quantity"
                       onClick={() => setQuantity((q) => Math.min(Math.max(1, available), q + 1))}
-                      className="w-8 h-8 md:w-9 md:h-9 rounded-full md:rounded-none bg-[#1C2E3F] md:bg-transparent text-white md:text-zinc-900 md:hover:bg-zinc-100 text-base md:text-sm font-semibold inline-flex items-center justify-center cursor-pointer"
+                      className="w-8 h-8 md:w-9 md:h-9 rounded-full md:rounded-none bg-[#14532D] md:bg-transparent text-white md:text-[#18181B] md:hover:bg-[#F3F2EE] text-base md:text-sm font-semibold inline-flex items-center justify-center cursor-pointer"
                     >
                       +
                     </button>
                   </div>
-                  <span className="hidden md:inline text-xs text-zinc-500 font-mono-tabular">
+                  <span className="hidden md:inline text-xs text-[#71717A] font-mono-tabular">
                     {lang === 'bn' ? 'মোট:' : 'Subtotal:'} {formatCurrencyBdt(lineSubtotal, lang)}
                   </span>
                 </div>
               )}
             </div>
 
-            {/* HelloSquare 2x2 CTA Matrix (ADD TO CART, BUY NOW, WhatsApp Order, Call For Order) */}
+            {/* Unified Purchase Action Module (Add to Cart, Buy Now, plus configured WhatsApp/Phone) */}
             {(() => {
-              const supportPhone = (
-                publicStudio?.studio?.footer?.supportPhone || '01970447979'
-              ).trim();
+              const supportPhone = (publicStudio?.studio?.footer?.supportPhone || '').trim();
               const rawWa = (
                 publicStudio?.marketing?.whatsappBusinessNumber || supportPhone
               ).replace(/[^0-9]/g, '');
-              const waDigits = rawWa.startsWith('0') ? `88${rawWa}` : rawWa;
+              const waDigits = rawWa ? (rawWa.startsWith('0') ? `88${rawWa}` : rawWa) : '';
               const productTitle = lang === 'bn' ? product.titleBn : product.titleEn;
               const waMessage =
                 lang === 'bn'
                   ? `আসসালামু আলাইকুম, আমি "${productTitle}" (${activeVariant?.labelBn || ''}) — ${formatNumber(effectiveQty, 'bn')}টি অর্ডার করতে চাই।`
                   : `Hello, I want to order "${productTitle}" (${activeVariant?.labelEn || ''}) x${effectiveQty}.`;
-              const waOrderHref = `https://wa.me/${waDigits}?text=${encodeURIComponent(waMessage)}`;
+              const waOrderHref = waDigits
+                ? `https://wa.me/${waDigits}?text=${encodeURIComponent(waMessage)}`
+                : '';
               const matchingBundles = bundleOffers.filter(
                 (b) => b.active && (b.productIds.length === 0 || b.productIds.includes(product.id))
               );
 
               return (
-                <div className="space-y-3.5 pt-4 border-t border-[#ECEAE3]">
+                <div className="space-y-3.5 pt-4 border-t border-[#E5E4DF]">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <button
                       type="button"
@@ -1423,7 +1353,7 @@ export function ProductPageView({
                       onClick={() => {
                         if (activeVariant) onAddToCart(product, activeVariant.id, effectiveQty);
                       }}
-                      className="h-11 px-4 rounded-[4px] bg-[#F2852A] hover:bg-[#D96F17] text-white text-xs sm:text-[13px] font-bold uppercase tracking-wide inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                      className="h-11 px-4 rounded-lg bg-white hover:bg-[#EDF5F0] border border-[#14532D] text-[#14532D] text-xs sm:text-[13px] font-bold tracking-wide inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
                     >
                       {isAdded ? (
                         <Check className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -1434,10 +1364,10 @@ export function ProductPageView({
                         {isAdded
                           ? lang === 'bn'
                             ? 'ব্যাগে যুক্ত হয়েছে'
-                            : 'ADDED TO CART'
+                            : 'Added to Cart'
                           : lang === 'bn'
                             ? 'ব্যাগে যোগ করুন'
-                            : 'ADD TO CART'}
+                            : 'Add to Cart'}
                       </span>
                     </button>
 
@@ -1447,7 +1377,7 @@ export function ProductPageView({
                       onClick={() => {
                         if (activeVariant) onBuyNow(product, activeVariant.id, effectiveQty);
                       }}
-                      className="h-11 px-4 rounded-[4px] bg-[#05211F] hover:bg-[#0D5652] text-white text-xs sm:text-[13px] font-bold uppercase tracking-wide inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
+                      className="h-11 px-4 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs sm:text-[13px] font-bold tracking-wide inline-flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
                     >
                       {isDigitalFulfillment && (
                         <Download className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -1456,56 +1386,60 @@ export function ProductPageView({
                         {isDigitalFulfillment
                           ? lang === 'bn'
                             ? 'কিনুন ও ডাউনলোড'
-                            : 'BUY & DOWNLOAD'
+                            : 'Buy & Download'
                           : lang === 'bn'
                             ? 'এখনই অর্ডার করুন'
-                            : 'BUY NOW'}
+                            : 'Buy Now'}
                       </span>
                     </button>
 
-                    <a
-                      href={waOrderHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="h-10 px-4 rounded-[4px] bg-[#20A564] hover:bg-[#198C53] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <MessageCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span>
-                        {lang === 'bn' ? 'হোয়াটসঅ্যাপে অর্ডার করুন' : 'Order On WhatsApp'}
-                      </span>
-                    </a>
+                    {waOrderHref && (
+                      <a
+                        href={waOrderHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="h-10 px-4 rounded-lg bg-[#EDF5F0] hover:bg-[#DCECE2] border border-[#C5DFCF] text-[#14532D] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <MessageCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+                        <span>
+                          {lang === 'bn' ? 'হোয়াটসঅ্যাপে অর্ডার করুন' : 'Order on WhatsApp'}
+                        </span>
+                      </a>
+                    )}
 
-                    <a
-                      href={`tel:${supportPhone.replace(/[^+\d]/g, '')}`}
-                      className="h-10 px-4 rounded-[4px] bg-[#1F3C8C] hover:bg-[#183072] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <Phone className="w-4 h-4 shrink-0" aria-hidden="true" />
-                      <span className="font-mono-tabular">
-                        {lang === 'bn'
-                          ? `কল করে অর্ডার: ${localizeDigits(supportPhone, 'bn')}`
-                          : `Call For Order: ${supportPhone}`}
-                      </span>
-                    </a>
+                    {supportPhone && (
+                      <a
+                        href={`tel:${supportPhone.replace(/[^+\d]/g, '')}`}
+                        className="h-10 px-4 rounded-lg bg-[#F3F2EE] hover:bg-[#E5E4DF] text-[#18181B] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+                      >
+                        <Phone className="w-4 h-4 shrink-0 text-[#52525B]" aria-hidden="true" />
+                        <span className="font-mono-tabular">
+                          {lang === 'bn'
+                            ? `কল অর্ডার: ${localizeDigits(supportPhone, 'bn')}`
+                            : `Call to Order: ${supportPhone}`}
+                        </span>
+                      </a>
+                    )}
                   </div>
 
-                  {/* Active Bundle / Combo Offer Strip (HelloSquare Parity) */}
+                  {/* Active Bundle / Combo Offer Strip */}
                   {matchingBundles.length > 0 && (
-                    <div className="rounded-[4px] border border-[#F2852A]/40 bg-[#FEF3E8] p-3 space-y-1.5">
+                    <div className="rounded-lg border border-[#F5D5AD] bg-[#FEF6EC] p-3 space-y-1.5">
                       {matchingBundles.slice(0, 2).map((bundle) => (
                         <div
                           key={bundle.id}
                           className="flex items-center justify-between gap-2 text-xs"
                         >
                           <div className="flex items-center gap-2 min-w-0">
-                            <span className="px-1.5 py-0.5 rounded-[3px] bg-[#F2852A] text-white text-[10px] font-bold uppercase shrink-0">
+                            <span className="px-1.5 py-0.5 rounded bg-[#B45309] text-white text-[10px] font-bold uppercase shrink-0">
                               <Tag className="w-3 h-3 inline mr-0.5" aria-hidden="true" />
                               {bundle.badgeText || 'Combo'}
                             </span>
-                            <span className="font-semibold text-[#232930] truncate">
+                            <span className="font-semibold text-[#18181B] truncate">
                               {lang === 'bn' ? bundle.titleBn : bundle.titleEn}
                             </span>
                           </div>
-                          <span className="font-bold text-[#20A564] font-mono-tabular shrink-0">
+                          <span className="font-bold text-[#14532D] font-mono-tabular shrink-0">
                             {bundle.discountType === 'PERCENT'
                               ? `${formatNumber(bundle.discountValue, lang)}% OFF`
                               : `${formatCurrencyBdt(bundle.discountValue, lang)} OFF`}
@@ -1516,13 +1450,13 @@ export function ProductPageView({
                   )}
 
                   {uniqueTags.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#646464]">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#71717A]">
                       {uniqueTags.slice(0, 6).map((tag) => (
                         <AppLink
                           key={tag.slug}
                           to={{ kind: 'tag', slug: tag.slug }}
                           onNavigate={onNavigate}
-                          className="hover:text-[#F2852A] transition-colors"
+                          className="hover:text-[#14532D] transition-colors"
                         >
                           #{tag.label}
                         </AppLink>
@@ -1721,6 +1655,48 @@ export function ProductPageView({
                 </AppLink>
               )}
             </div>
+
+            {/* Competing Verified Seller Offers (Multi-Vendor Offer Comparison) */}
+            {pimDetail && pimDetail.sellerOffers.length > 0 && (
+              <div className="pt-4 border-t border-zinc-200/80 space-y-2.5">
+                <p className="text-xs font-semibold text-zinc-900">
+                  {lang === 'bn'
+                    ? `অন্যান্য ভেরিফায়েড বিক্রেতা (${formatNumber(pimDetail.sellerOffers.length, 'bn')})`
+                    : `Other Verified Sellers (${pimDetail.sellerOffers.length})`}
+                </p>
+                <div className="space-y-2">
+                  {pimDetail.sellerOffers.map((offer) => (
+                    <div
+                      key={offer.id}
+                      className="rounded-lg border border-[#E5E4DF] bg-[#FAFAF8] p-2.5 space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#18181B] truncate">
+                          {lang === 'bn' ? offer.sellerNameBn : offer.sellerName}
+                        </span>
+                        <span className="font-mono-tabular font-bold text-[#14532D] shrink-0">
+                          {formatCurrencyBdt(offer.priceBdt, lang)}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#52525B]">
+                        {offer.availableStock > 0
+                          ? lang === 'bn'
+                            ? `স্টক: ${formatNumber(offer.availableStock, 'bn')}টি · হ্যান্ডলিং ${formatNumber(offer.handlingDays, 'bn')} দিন`
+                            : `In stock (${offer.availableStock}) · Ships in ${offer.handlingDays}d`
+                          : lang === 'bn'
+                            ? 'স্টক শেষ'
+                            : 'Out of stock'}
+                      </p>
+                      {(offer.warrantyEn || offer.warrantyBn) && (
+                        <p className="text-[11px] text-[#71717A]">
+                          {lang === 'bn' ? offer.warrantyBn || offer.warrantyEn : offer.warrantyEn}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </aside>
         </section>
 
@@ -1755,24 +1731,94 @@ export function ProductPageView({
 
             <div className="p-5 sm:p-6">
               {activeTab === 'specification' && (
-                <div className="border border-zinc-200/80 rounded-xl overflow-hidden">
-                  <dl className="divide-y divide-zinc-200/70 text-xs sm:text-sm">
-                    {specRows.map((row, idx) => (
-                      <div
-                        key={row.label}
-                        className={`grid grid-cols-1 sm:grid-cols-12 ${
-                          idx % 2 === 0 ? 'bg-zinc-50/60' : 'bg-white'
-                        }`}
-                      >
-                        <dt className="sm:col-span-4 px-4 py-2.5 font-medium text-zinc-500 sm:border-r border-zinc-200/70">
-                          {row.label}
-                        </dt>
-                        <dd className="sm:col-span-8 px-4 py-2.5 text-zinc-900 font-medium">
-                          {row.value}
-                        </dd>
+                <div className="space-y-5">
+                  <div className="border border-zinc-200/80 rounded-xl overflow-hidden">
+                    <dl className="divide-y divide-zinc-200/70 text-xs sm:text-sm">
+                      {specRows.map((row, idx) => (
+                        <div
+                          key={row.label}
+                          className={`grid grid-cols-1 sm:grid-cols-12 ${
+                            idx % 2 === 0 ? 'bg-zinc-50/60' : 'bg-white'
+                          }`}
+                        >
+                          <dt className="sm:col-span-4 px-4 py-2.5 font-medium text-zinc-500 sm:border-r border-zinc-200/70">
+                            {row.label}
+                          </dt>
+                          <dd className="sm:col-span-8 px-4 py-2.5 text-zinc-900 font-medium">
+                            {row.value}
+                          </dd>
+                        </div>
+                      ))}
+                    </dl>
+                  </div>
+
+                  {/* Authoritative Grouped Relational PIM Specifications */}
+                  {pimDetail && pimDetail.specGroups.length > 0 && (
+                    <div className="space-y-4">
+                      {pimDetail.specGroups.map((group) => (
+                        <div
+                          key={group.groupId}
+                          className="border border-[#E5E4DF] rounded-xl overflow-hidden"
+                        >
+                          <div className="px-4 py-2 bg-[#FAFAF8] border-b border-[#E5E4DF]">
+                            <h3 className="text-xs font-bold uppercase tracking-wider text-[#14532D]">
+                              {lang === 'bn' ? group.groupNameBn : group.groupNameEn}
+                            </h3>
+                          </div>
+                          <dl className="divide-y divide-[#E5E4DF]/70 text-xs sm:text-sm">
+                            {group.rows.map((r, idx) => (
+                              <div
+                                key={`${r.attributeId}-${idx}`}
+                                className={`grid grid-cols-1 sm:grid-cols-12 ${
+                                  idx % 2 === 0 ? 'bg-white' : 'bg-[#FAFAF8]/60'
+                                }`}
+                              >
+                                <dt className="sm:col-span-4 px-4 py-2.5 font-medium text-[#52525B] sm:border-r border-[#E5E4DF]/70">
+                                  {lang === 'bn' ? r.nameBn : r.nameEn}
+                                </dt>
+                                <dd className="sm:col-span-8 px-4 py-2.5 text-[#18181B] font-medium">
+                                  {lang === 'bn' ? r.valueBn : r.valueEn}
+                                  {r.unit ? ` ${r.unit}` : ''}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Bundle Component Breakdown & Savings */}
+                  {pimDetail?.bundle && (
+                    <div className="border border-[#14532D]/30 bg-[#EDF5F0]/50 rounded-xl p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-[#14532D]">
+                          {lang === 'bn' ? pimDetail.bundle.nameBn : pimDetail.bundle.nameEn}
+                        </h3>
+                        {pimDetail.bundle.savingsBdt > 0 && (
+                          <span className="px-2.5 py-0.5 rounded bg-[#14532D] text-white text-xs font-semibold">
+                            {lang === 'bn'
+                              ? `সাশ্রয় ${formatCurrencyBdt(pimDetail.bundle.savingsBdt, 'bn')} (${formatNumber(pimDetail.bundle.savingsPct, 'bn')}%)`
+                              : `Save ${formatCurrencyBdt(pimDetail.bundle.savingsBdt, 'en')} (${pimDetail.bundle.savingsPct}%)`}
+                          </span>
+                        )}
                       </div>
-                    ))}
-                  </dl>
+                      <ul className="space-y-1 text-xs text-[#18181B]">
+                        {pimDetail.bundle.components.map((c) => (
+                          <li key={`${c.componentProductId}-${c.componentVariantId || 'any'}`}>
+                            • {formatNumber(c.quantity, lang)}×{' '}
+                            <AppLink
+                              to={{ kind: 'product', slug: c.slug }}
+                              onNavigate={onNavigate}
+                              className="underline hover:text-[#14532D] font-medium"
+                            >
+                              {lang === 'bn' ? c.titleBn : c.titleEn}
+                            </AppLink>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2161,8 +2207,8 @@ export function ProductPageView({
         )}
       </div>
 
-      {/* Sticky Mobile Dual-Pill Action Bar docked cleanly above MobileBottomNav */}
-      <div className="md:hidden fixed bottom-[62px] inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-zinc-200/85 px-3.5 py-2 shadow-[0_-2px_12px_rgba(15,23,42,0.05)]">
+      {/* Sticky Mobile Action Bar (MobileBottomNav auto-hides on PDP) */}
+      <div className="md:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 backdrop-blur-md border-t border-[#E5E4DF] px-3.5 pt-2.5 pb-[calc(env(safe-area-inset-bottom)+0.625rem)] shadow-[0_-2px_12px_rgba(24,24,27,0.06)]">
         <div className="max-w-[480px] mx-auto grid grid-cols-2 gap-2.5">
           <CommerceCtaButton
             variant="cart"
@@ -2210,6 +2256,42 @@ export function ProductPageView({
           </CommerceCtaButton>
         </div>
       </div>
+
+      {/* Product Image Zoom Lightbox Modal */}
+      {zoomOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-xs"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setZoomOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={lang === 'bn' ? product.titleBn : product.titleEn}
+            className="relative w-full max-w-2xl bg-white rounded-2xl overflow-hidden shadow-2xl border border-[#E5E4DF]"
+          >
+            <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-[#E5E4DF]">
+              <p className="text-xs sm:text-sm font-semibold text-[#18181B] truncate">
+                {lang === 'bn' ? product.titleBn : product.titleEn} — {galleryViews[activeThumbIdx].label}
+              </p>
+              <button
+                type="button"
+                onClick={() => setZoomOpen(false)}
+                aria-label={lang === 'bn' ? 'বন্ধ করুন' : 'Close zoom'}
+                className="w-8 h-8 rounded-lg text-[#52525B] hover:bg-[#F3F2EE] inline-flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+            <div className="aspect-square max-h-[75vh] w-full bg-[#F3F2EE] flex items-center justify-center p-4">
+              <div className="w-full h-full max-w-[540px] max-h-[540px]">
+                <ProductPlateVisual product={product} lang={lang} />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {isBook && product.bookMeta && (
         <LookInsideReaderModal

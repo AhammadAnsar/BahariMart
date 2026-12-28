@@ -5,6 +5,7 @@ export type AdminTabRoute =
   | 'dashboard'
   | 'products'
   | 'product-new'
+  | 'pim-hub'
   | 'brands'
   | 'categories'
   | 'attributes'
@@ -216,6 +217,8 @@ const ADMIN_TAB_SEGMENTS: Record<string, AdminTabRoute> = {
   products: 'products',
   'product-new': 'product-new',
   'add-product': 'product-new',
+  'pim-hub': 'pim-hub',
+  pim: 'pim-hub',
   brands: 'brands',
   categories: 'categories',
   attributes: 'attributes',
@@ -272,6 +275,7 @@ const ADMIN_TAB_TO_SEGMENT: Record<AdminTabRoute, string> = {
   dashboard: '',
   products: 'products',
   'product-new': 'product-new',
+  'pim-hub': 'pim-hub',
   brands: 'brands',
   categories: 'categories',
   attributes: 'attributes',

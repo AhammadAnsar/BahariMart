@@ -30,14 +30,17 @@ export function validateDriverConfig(
     fallback: (typeof SUPPORTED_DRIVERS)[K][number]
   ): (typeof SUPPORTED_DRIVERS)[K][number] => {
     const raw = (env[key] || '').trim().toLowerCase();
-    const value = raw || fallback;
+    const normalized =
+      !raw || raw === '0' || raw === 'false' || raw === 'off' || raw === 'none'
+        ? fallback
+        : raw;
     const allowed = SUPPORTED_DRIVERS[key] as readonly string[];
-    if (!allowed.includes(value)) {
+    if (!allowed.includes(normalized)) {
       throw new Error(
-        `Unsupported ${key}="${value}". Implemented drivers for this build: ${allowed.join(', ')}. Configure a supported driver or install the external adapter before startup.`
+        `Unsupported ${key}="${normalized}". Implemented drivers for this build: ${allowed.join(', ')}. Configure a supported driver or install the external adapter before startup.`
       );
     }
-    return value as (typeof SUPPORTED_DRIVERS)[K][number];
+    return normalized as (typeof SUPPORTED_DRIVERS)[K][number];
   };
 
   return {

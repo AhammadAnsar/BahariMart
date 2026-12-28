@@ -41,7 +41,7 @@ export function WishlistDrawer({
       aria-label={lang === 'bn' ? 'পছন্দের তালিকা' : 'Saved items'}
     >
       <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
-      <div className="relative z-10 w-full md:w-[420px] md:h-full max-h-[85vh] md:max-h-full bg-[#F5F4F0] md:bg-white rounded-t-[28px] md:rounded-none flex flex-col overflow-hidden shadow-2xl">
+      <div className="relative z-10 w-full md:w-[420px] md:h-full max-h-[85vh] md:max-h-full bg-[#F3F2EE] md:bg-white rounded-t-[28px] md:rounded-none flex flex-col overflow-hidden shadow-2xl">
         {/* Mobile grab handle */}
         <div className="md:hidden pt-2.5 pb-1 flex justify-center">
           <span className="w-10 h-1 rounded-full bg-zinc-300" aria-hidden="true" />
@@ -49,7 +49,7 @@ export function WishlistDrawer({
 
         <div className="px-5 py-3.5 border-b border-zinc-200/80 flex items-center justify-between gap-3 bg-white/70">
           <div className="flex items-center gap-2">
-            <Heart className="w-4 h-4 text-[#B45324] fill-[#B45324]" aria-hidden="true" />
+            <Heart className="w-4 h-4 text-[#B45309] fill-[#B45309]" aria-hidden="true" />
             <h2 className="text-base font-bold text-zinc-900">
               {lang === 'bn' ? 'পছন্দের তালিকা' : 'Saved Items'}
             </h2>
@@ -81,7 +81,7 @@ export function WishlistDrawer({
         <div className="flex-1 overflow-y-auto p-4 space-y-3">
           {savedProducts.length === 0 ? (
             <div className="bg-white rounded-2xl border border-zinc-200/70 p-8 text-center space-y-3">
-              <div className="w-12 h-12 rounded-full bg-[#F5F4F0] mx-auto flex items-center justify-center text-zinc-400">
+              <div className="w-12 h-12 rounded-full bg-[#F3F2EE] mx-auto flex items-center justify-center text-zinc-400">
                 <Heart className="w-5 h-5" aria-hidden="true" />
               </div>
               <p className="text-sm font-semibold text-zinc-900">
@@ -148,7 +148,7 @@ export function WishlistDrawer({
                     </div>
 
                     <div className="flex items-baseline gap-1.5 tabular-nums">
-                      <span className="text-sm font-bold text-[#B45324]">
+                      <span className="text-sm font-bold text-[#B45309]">
                         {formatCurrencyBdt(activeVar?.priceBdt ?? 0, lang)}
                       </span>
                       {activeVar?.compareAtBdt && activeVar.compareAtBdt > activeVar.priceBdt && (
@@ -164,7 +164,7 @@ export function WishlistDrawer({
                         onClick={() => {
                           if (vId) onAddToCart(product, vId);
                         }}
-                        className="flex-1 h-8 rounded-full border border-zinc-200 bg-[#F5F4F0] text-zinc-900 text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
+                        className="flex-1 h-8 rounded-full border border-zinc-200 bg-[#F3F2EE] text-zinc-900 text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer"
                       >
                         <ShoppingBag className="w-3 h-3" aria-hidden="true" />
                         <span>{lang === 'bn' ? 'ব্যাগে যোগ' : 'Add'}</span>

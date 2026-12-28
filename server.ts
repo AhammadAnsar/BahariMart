@@ -6,6 +6,7 @@ import path from 'node:path';
 import helmet from 'helmet';
 import cors from 'cors';
 import { CommerceStore } from './server/db/store';
+import { PimRepository } from './server/db/pimRepository';
 import {
   BdCourierLogisticsProvider,
   BdPaymentGatewayProvider,
@@ -209,6 +210,7 @@ async function bootstrap() {
   // Initialize SQL-backed Store & Providers (CRIT-05)
   const storage = new LocalDiskStorageProvider(storageDir);
   const store = new CommerceStore(storage);
+  const pim = new PimRepository(store.sql);
   const cache = new MemoryLruCacheProvider(400);
   const search = new BilingualCatalogSearchProvider();
   const payment = new BdPaymentGatewayProvider();
@@ -304,6 +306,10 @@ async function bootstrap() {
       generateSitemapXml(baseUrl, db.products, db.posts, db.pages, topicSlugs, {
         sellers: db.sellers,
         categories: db.categories,
+        brands: db.brands,
+        collections: pim.listCollections(),
+        promotions: pim.listPromotionRules(),
+        bundles: pim.listProductBundles(),
       })
     );
   });
@@ -334,6 +340,12 @@ async function bootstrap() {
       req.path.startsWith('/src/')
     ) {
       next();
+      return;
+    }
+    const pimRedirect = pim.findActiveRedirect(req.path);
+    if (pimRedirect) {
+      pim.incrementCatalogRedirectHit(pimRedirect.id);
+      res.redirect(pimRedirect.statusCode, pimRedirect.targetPath);
       return;
     }
     const db = store.snapshot();
@@ -436,9 +448,29 @@ async function bootstrap() {
         ...(resolvedConfig.server || {}),
         middlewareMode: true,
       },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+
+    const devIndexPath = path.resolve(process.cwd(), 'index.html');
+    app.get('*', async (req, res, next) => {
+      try {
+        const rawTemplate = fs.readFileSync(devIndexPath, 'utf8');
+        const db = store.snapshot();
+        const baseUrl = resolveCanonicalBaseUrl(store);
+        const meta = resolveSsrRouteMetadata(req.path, db, baseUrl, {
+          pim,
+          query: req.query as Record<string, unknown>,
+        });
+        const ssrHtml = injectSsrMetadataIntoHtml(rawTemplate, meta);
+        const transformed = await vite.transformIndexHtml(req.originalUrl, ssrHtml);
+        res.setHeader('Cache-Control', 'no-cache');
+        res.status(meta.statusCode).type('html').send(transformed);
+      } catch (err) {
+        vite.ssrFixStacktrace(err as Error);
+        next(err);
+      }
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     const indexPath = path.join(distDir, 'index.html');
@@ -467,7 +499,10 @@ async function bootstrap() {
       }
       const db = store.snapshot();
       const baseUrl = resolveCanonicalBaseUrl(store);
-      const meta = resolveSsrRouteMetadata(req.path, db, baseUrl);
+      const meta = resolveSsrRouteMetadata(req.path, db, baseUrl, {
+        pim,
+        query: req.query as Record<string, unknown>,
+      });
       const renderedHtml = injectSsrMetadataIntoHtml(cachedIndexHtml, meta);
       res.setHeader('Cache-Control', 'no-cache');
       res.status(meta.statusCode).type('html').send(renderedHtml);

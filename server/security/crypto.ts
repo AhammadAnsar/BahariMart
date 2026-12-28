@@ -116,7 +116,7 @@ export function ensureRuntimeProductionSecrets(storageDir: string): {
  * and private digital asset downloads D04).
  */
 export function signScopedCapabilityToken(
-  purpose: 'ORDER_TRACK' | 'DIGITAL_DOWNLOAD',
+  purpose: 'ORDER_TRACK' | 'DIGITAL_DOWNLOAD' | 'RETURN_REQUEST',
   payload: Record<string, string>,
   ttlSeconds = 900
 ): string {
@@ -128,7 +128,7 @@ export function signScopedCapabilityToken(
 
 export function verifyScopedCapabilityToken(
   token: string,
-  expectedPurpose: 'ORDER_TRACK' | 'DIGITAL_DOWNLOAD'
+  expectedPurpose: 'ORDER_TRACK' | 'DIGITAL_DOWNLOAD' | 'RETURN_REQUEST'
 ): Record<string, string> | null {
   const parts = (token || '').split('.');
   if (parts.length !== 2) return null;
@@ -230,6 +230,17 @@ export function timingSafeStringEqual(a: string, b: string): boolean {
 
 export function generateOtpCode(): string {
   return String(crypto.randomInt(100000, 1000000));
+}
+
+/**
+ * Peppered HMAC-SHA256 OTP hash bound to (phone, purpose, code) so leaked OTP hashes
+ * cannot be brute-forced offline across the 1,000,000-code space (C02).
+ */
+export function hashOtpChallengeCode(phone: string, purpose: string, code: string): string {
+  return crypto
+    .createHmac('sha256', getSessionSecret())
+    .update(`otp:v2:${phone}:${purpose}:${code}`)
+    .digest('hex');
 }
 
 export function generateSecureId(prefix: string, byteLength = 12): string {

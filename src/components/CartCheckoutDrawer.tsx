@@ -45,6 +45,7 @@ import type {
 import { formatCurrencyBdt, formatNumber } from '../shared/localeFormat';
 import { api, type PublicStudioPayload } from '../lib/api';
 import { BdAddressPicker } from './BdAddressPicker';
+import { useDeliveryLocation } from './DeliveryLocationContext';
 import { OrderConfirmationCard } from './OrderConfirmationCard';
 
 interface CartCheckoutDrawerProps {
@@ -78,14 +79,20 @@ export function CartCheckoutDrawer({
   publicStudio,
   preferredPromo,
 }: CartCheckoutDrawerProps) {
+  const deliveryLocation = useDeliveryLocation();
   const [form, setForm] = useState<CheckoutFormInput>({
     firstName: '',
     lastName: '',
     email: '',
     phone: '',
     bdAddress: createEmptyBdAddress(),
-    division: 'Dhaka Metro',
+    division: deliveryLocation.division,
   });
+  useEffect(() => {
+    if (!form.bdAddress.divisionId && form.division !== deliveryLocation.division) {
+      setForm((prev) => ({ ...prev, division: deliveryLocation.division }));
+    }
+  }, [deliveryLocation.division, form.bdAddress.divisionId, form.division]);
   const [fieldErrors, setFieldErrors] = useState<CheckoutValidationResult['errors']>({});
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('COD');
   const [promoDraft, setPromoDraft] = useState('');
@@ -317,11 +324,15 @@ export function CartCheckoutDrawer({
   };
 
   const handleAddressChange = (nextAddr: BdAddressSelection) => {
+    const resolvedZone = resolveDeliveryZoneFromAddress(nextAddr);
     setForm((prev) => ({
       ...prev,
       bdAddress: nextAddr,
-      division: resolveDeliveryZoneFromAddress(nextAddr),
+      division: resolvedZone,
     }));
+    if (nextAddr.divisionId) {
+      deliveryLocation.setDivision(resolvedZone);
+    }
     setFieldErrors((prev) => {
       if (!prev.bdAddress) return prev;
       const next = { ...prev };
@@ -843,17 +854,17 @@ export function CartCheckoutDrawer({
                         onClick={() => !disabled && setPaymentMethod(opt.id)}
                         className={`p-3 rounded-xl border text-left transition-colors flex items-start justify-between gap-2 ${
                           disabled
-                            ? 'border-zinc-200 bg-zinc-50 text-zinc-400 opacity-60 cursor-not-allowed'
+                            ? 'border-[#E5E4DF] bg-[#F3F2EE] text-[#A1A1AA] opacity-60 cursor-not-allowed'
                             : selected
-                              ? 'border-zinc-900 bg-zinc-900 text-white cursor-pointer'
-                              : 'border-zinc-200 bg-white hover:border-zinc-400 text-zinc-900 cursor-pointer'
+                              ? 'border-[#14532D] bg-[#14532D] text-white cursor-pointer'
+                              : 'border-[#E5E4DF] bg-white hover:border-[#14532D]/60 text-[#18181B] cursor-pointer'
                         }`}
                       >
                         <div className="min-w-0">
                           <p className="text-xs font-semibold truncate">{opt.title}</p>
                           <p
                             className={`text-[11px] mt-0.5 truncate ${
-                              selected ? 'text-zinc-300' : 'text-zinc-500'
+                              selected ? 'text-white/80' : 'text-[#71717A]'
                             }`}
                           >
                             {opt.desc}
@@ -861,10 +872,10 @@ export function CartCheckoutDrawer({
                         </div>
                         <span
                           className={`w-3.5 h-3.5 rounded-full border mt-0.5 flex items-center justify-center shrink-0 ${
-                            selected ? 'border-white bg-white' : 'border-zinc-300'
+                            selected ? 'border-white bg-white' : 'border-[#CFCBC2]'
                           }`}
                         >
-                          {selected && <span className="w-1.5 h-1.5 rounded-full bg-zinc-900" />}
+                          {selected && <span className="w-1.5 h-1.5 rounded-full bg-[#14532D]" />}
                         </span>
                       </button>
                     );
@@ -963,7 +974,7 @@ export function CartCheckoutDrawer({
               type="submit"
               form="sidebar-checkout-form"
               disabled={submitting || !quote}
-              className="w-full py-3.5 px-5 bg-zinc-900 hover:bg-zinc-800 text-white text-sm font-medium rounded-xl transition-colors cursor-pointer disabled:opacity-50"
+              className="w-full py-3.5 px-5 bg-[#14532D] hover:bg-[#0F3F22] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
             >
               {submitting
                 ? lang === 'bn'

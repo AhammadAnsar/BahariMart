@@ -1,34 +1,30 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
-  ArrowUpRight,
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   Layers,
   LayoutGrid,
   List,
   Package,
-  Search,
-  ShoppingBag,
-  SlidersHorizontal,
+  ShieldCheck,
   Sparkles,
   Tag,
-  X,
+  Truck,
 } from 'lucide-react';
 import {
   getProductType,
-  scoreCatalogMatch,
   type Language,
   type ProductRecord,
   type ProductType,
 } from '../shared/commerce';
 import type { PublicCmsPayload } from '../shared/cms';
-import { parseAppRoute, type AppRoute } from '../shared/router';
-import { api, type PublicStudioPayload } from '../lib/api';
-import { t } from '../i18n/copy';
-import { ProductCard as UiProductCard } from '@/components/ui/product-card';
+import { loadRecentlyViewedIds } from '../shared/recentlyViewed';
+import type { AppRoute } from '../shared/router';
+import type { PublicStudioPayload } from '../lib/api';
 import type { PublicSellerSummary } from '../shared/vendorPerformance';
 import {
   buildMainCategorySections,
@@ -38,13 +34,12 @@ import {
 import {
   formatCurrencyBdt,
   formatNumber,
-  localizeBrandName,
   localizeCtaText,
-  localizeDigits,
 } from '../shared/localeFormat';
 import { AppLink } from './AppLink';
 import { BestVendorsCarousel } from './BestVendorsCarousel';
 import { CommerceCtaLink } from './CommerceCtaButton';
+import { FlashSaleBanner } from './FlashSaleBanner';
 import {
   HomeFeaturedSection,
   HomeMainCategorySections,
@@ -52,7 +47,6 @@ import {
 } from './HomeShowcaseSections';
 import { MobileProductTile } from './MobileProductTile';
 import { ProductCard } from './ProductCard';
-import { FlashSaleBanner } from './FlashSaleBanner';
 import type { CategorySummary } from './StorefrontSubnav';
 
 interface StorefrontViewProps {
@@ -81,7 +75,6 @@ type DeptTab = 'all' | ProductType;
 
 export function StorefrontView({
   lang,
-  onToggleLang,
   products,
   allProductsForShelf,
   categories,
@@ -100,18 +93,23 @@ export function StorefrontView({
   publicStudio,
   onApplyPromoCode,
 }: StorefrontViewProps) {
-  const copy = t(lang);
   const [slideIdx, setSlideIdx] = useState(0);
   const [deptTab, setDeptTab] = useState<DeptTab>('all');
-  const [mobileCategoryKey, setMobileCategoryKey] = useState<string>('all');
-  const [searchQuery, setSearchQuery] = useState('');
   const [catalogLayout, setCatalogLayout] = useState<'grid' | 'list'>('grid');
+  const [recentIds, setRecentIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    setRecentIds(loadRecentlyViewedIds());
+  }, []);
 
   const heroEvents = useMemo(() => {
-    const featured = cms.events.filter((ev) => ev.featuredOnHero && ev.image);
+    const now = Date.now();
+    const live = cms.events.filter(
+      (ev) => !ev.endsAt || new Date(ev.endsAt).getTime() > now
+    );
+    const featured = live.filter((ev) => ev.featuredOnHero && ev.image);
     if (featured.length > 0) return featured;
-    const withImg = cms.events.filter((ev) => Boolean(ev.image));
-    return withImg;
+    return live.filter((ev) => Boolean(ev.image));
   }, [cms.events]);
 
   const safeSlideIdx = heroEvents.length > 0 ? slideIdx % heroEvents.length : 0;
@@ -143,281 +141,625 @@ export function StorefrontView({
     [categories, showcaseSource]
   );
 
+  // Strictly active & non-expired offers only (zero fallback to inactive offers)
+  const activeOffer = useMemo(() => {
+    const now = Date.now();
+    return (
+      cms.offers.find(
+        (o) =>
+          o.active &&
+          (!o.startsAt || new Date(o.startsAt).getTime() <= now) &&
+          (!o.endsAt || new Date(o.endsAt).getTime() > now)
+      ) || null
+    );
+  }, [cms.offers]);
+
+  const recentlyViewedProducts = useMemo(() => {
+    if (recentIds.length === 0 || showcaseSource.length === 0) return [];
+    const byId = new Map(showcaseSource.map((p) => [p.id, p]));
+    return recentIds
+      .map((id) => byId.get(id))
+      .filter((p): p is ProductRecord => Boolean(p))
+      .slice(0, 4);
+  }, [recentIds, showcaseSource]);
+
   const filteredCatalog = useMemo(() => {
     let list = products;
     if (deptTab !== 'all') {
       list = list.filter((p) => getProductType(p) === deptTab);
     }
-    const q = searchQuery.trim();
-    if (q) {
-      list = list
-        .map((p) => ({ p, score: scoreCatalogMatch(p, q) }))
-        .filter((entry) => entry.score > 0)
-        .sort((a, b) => b.score - a.score)
-        .map((entry) => entry.p);
-    }
     return list;
-  }, [products, deptTab, searchQuery]);
+  }, [products, deptTab]);
 
-  // Mobile circular categories (All + 3 departments + top dynamic catalog categories)
-  const mobileCategoryCircles = useMemo(() => {
-    const extraIcons = [ShoppingBag, Tag, Layers, Sparkles];
-    const base: Array<{ key: string; label: string; icon: typeof LayoutGrid }> = [
-      { key: 'all', label: lang === 'bn' ? 'সব' : 'All', icon: LayoutGrid },
-      { key: 'type:book', label: lang === 'bn' ? 'বই' : 'Books', icon: BookOpen },
-      { key: 'type:digital', label: lang === 'bn' ? 'ডিজিটাল' : 'Digital', icon: Download },
-      { key: 'type:physical', label: lang === 'bn' ? 'ফিজিক্যাল' : 'Goods', icon: Package },
-    ];
-    const dynamicExtras = categories
-      .filter((c) => c.slug !== 'common' && c.slug !== 'books' && c.slug !== 'digital')
-      .slice(0, 4)
-      .map((c, idx) => ({
-        key: `cat:${c.slug}`,
-        label: lang === 'bn' ? c.nameBn : c.nameEn,
-        icon: extraIcons[idx % extraIcons.length],
-      }));
-    return [...base, ...dynamicExtras];
-  }, [categories, lang]);
-
-  const mobileFilteredProducts = useMemo(() => {
-    if (mobileCategoryKey === 'all') {
-      return featuredProducts.length > 0 ? featuredProducts : products.slice(0, 8);
-    }
-    if (mobileCategoryKey.startsWith('type:')) {
-      const targetType = mobileCategoryKey.slice(5) as ProductType;
-      return products.filter((p) => getProductType(p) === targetType);
-    }
-    if (mobileCategoryKey.startsWith('cat:')) {
-      const slug = mobileCategoryKey.slice(4);
-      return products.filter((p) => p.categorySlug === slug);
-    }
-    return products;
-  }, [mobileCategoryKey, featuredProducts, products]);
-
-  const activeOffer = useMemo(
-    () => cms.offers.find((o) => o.active) || cms.offers[0] || null,
-    [cms.offers]
+  const visualCategories = useMemo(
+    () => categories.filter((c) => c.slug && c.slug !== 'common' && c.count > 0).slice(0, 8),
+    [categories]
   );
 
   const publishedPosts = useMemo(
-    () => cms.posts.filter((p) => p.status === 'PUBLISHED').slice(0, 6),
+    () => cms.posts.filter((p) => p.status === 'PUBLISHED').slice(0, 3),
     [cms.posts]
   );
-
-  const deptTabs: Array<{ id: DeptTab; label: string }> = [
-    { id: 'all', label: lang === 'bn' ? 'সব পণ্য' : 'All' },
-    { id: 'book', label: lang === 'bn' ? 'বই' : 'Books' },
-    { id: 'digital', label: lang === 'bn' ? 'ডিজিটাল' : 'Digital' },
-    { id: 'physical', label: lang === 'bn' ? 'ফিজিক্যাল' : 'Physical' },
-  ];
 
   const studioSections = publicStudio?.studio?.sections ?? [];
   const isSectionVisible = (type: string) => {
     const match = studioSections.find((s) => s.type === type);
     return match ? match.visible : true;
   };
-  const reusableBlocks = publicStudio?.studio?.reusableBlocks ?? [];
+
+  const deptTabs: Array<{ id: DeptTab; label: string }> = [
+    { id: 'all', label: lang === 'bn' ? 'সব পণ্য' : 'All' },
+    { id: 'physical', label: lang === 'bn' ? 'ফিজিক্যাল' : 'Physical' },
+    { id: 'book', label: lang === 'bn' ? 'বই ও ই-বুক' : 'Books' },
+    { id: 'digital', label: lang === 'bn' ? 'ডিজিটাল' : 'Digital' },
+  ];
+
+  const heroTitle =
+    activeEvent
+      ? lang === 'bn'
+        ? activeEvent.titleBn
+        : activeEvent.titleEn
+      : lang === 'bn'
+        ? 'বাংলাদেশের যাচাইকৃত বিক্রেতা, খাঁটি পণ্য ও বই — এক নির্ভরযোগ্য শপে'
+        : 'Verified Bangladeshi sellers, authentic pantry goods, and books in one place';
+
+  const heroDesc =
+    activeEvent
+      ? lang === 'bn'
+        ? activeEvent.descBn
+        : activeEvent.descEn
+      : lang === 'bn'
+        ? '৬৪ জেলায় দ্রুত হোম ডেলিভারি, ক্যাশ অন ডেলিভারি, বিকাশ/নগদ এবং ডিজিটাল পণ্যে তাৎক্ষণিক ডাউনলোড।'
+        : 'Fast 64-district delivery, Cash on Delivery, bKash/Nagad checkout, and instant downloads on digital goods.';
 
   return (
-    <main id="top" className="bg-[#FAF8F3] pb-24 md:pb-20 overflow-x-clip">
-      {/* =================================================================== */}
-      {/* MOBILE STOREFRONT (HelloSquare Warm Ivory Canvas < md)              */}
-      {/* =================================================================== */}
-      <div className="md:hidden px-3.5 pt-3 space-y-5">
-        {/* 1. Compact Greeting */}
-        <section className="min-w-0 flex items-center justify-between gap-2">
-          <div>
-            <p className="text-[11.5px] font-semibold text-[#F2852A] uppercase tracking-wide">
-              {lang === 'bn' ? 'বাহারি-মার্ট শপ' : 'BahariMart Store'}
-            </p>
-            <h1 className="font-editorial text-[20px] font-bold tracking-tight text-[#232930] leading-tight mt-0.5">
-              {lang === 'bn' ? 'আজ কী সংগ্রহ করবেন?' : 'What are you picking today?'}
-            </h1>
-          </div>
-          <AppLink
-            to={{ kind: 'offers' }}
-            onNavigate={onNavigate}
-            className="px-3 py-1.5 rounded-[4px] bg-[#FEF3E8] border border-[#F2852A]/40 text-[#D96F17] text-[11px] font-bold whitespace-nowrap shrink-0"
+    <main id="top" className="bg-[#FAFAF8] pb-24 md:pb-20 overflow-x-clip">
+      <div className="max-w-[1280px] mx-auto px-3.5 sm:px-6 pt-4 md:pt-6 space-y-8 md:space-y-12">
+        {/* 1. Editorial Campaign Hero (12-col Asymmetric Split) */}
+        {isSectionVisible('hero') && (
+          <section
+            aria-label={lang === 'bn' ? 'প্রধান ক্যাম্পেইন' : 'Featured campaign'}
+            className="bg-white border border-[#E5E4DF] rounded-2xl overflow-hidden grid grid-cols-1 lg:grid-cols-12"
           >
-            {lang === 'bn' ? 'অফার জোন' : 'Offer Zone'}
-          </AppLink>
-        </section>
+            <div className="lg:col-span-7 p-5 sm:p-8 lg:p-10 flex flex-col justify-between gap-6">
+              <div className="space-y-3.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-bold uppercase tracking-[0.08em] text-[#14532D]">
+                    {activeEvent
+                      ? lang === 'bn'
+                        ? 'চলমান ক্যাম্পেইন'
+                        : 'Featured Campaign'
+                      : lang === 'bn'
+                        ? 'বাহারি-মার্ট মার্কেটপ্লেস'
+                        : 'BahariMart Marketplace'}
+                  </span>
+                  {activeOffer && (
+                    <>
+                      <span className="text-[#D4D2CA]" aria-hidden="true">·</span>
+                      <span className="font-semibold text-[#B45309] font-mono-tabular">
+                        {lang === 'bn'
+                          ? `কুপন: ${activeOffer.code}`
+                          : `Promo: ${activeOffer.code}`}
+                      </span>
+                    </>
+                  )}
+                </div>
 
-        {/* 1B. Live Seasonal Countdown Flash Sale Banner (Eid & Pohela Boishakh) */}
-        {isSectionVisible('flash-sale') && (
-          <FlashSaleBanner
-            lang={lang}
-            events={cms.events}
-            offers={cms.offers}
-            onNavigate={onNavigate}
-            onApplyPromoCode={onApplyPromoCode}
-            variant="mobile"
-          />
+                <h1 className="font-editorial text-2xl sm:text-3xl lg:text-[2.25rem] font-bold text-[#18181B] leading-[1.2] tracking-tight">
+                  {heroTitle}
+                </h1>
+
+                <p className="text-sm text-[#52525B] leading-relaxed max-w-xl">
+                  {heroDesc}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                  <CommerceCtaLink
+                    variant="shop"
+                    size="md"
+                    to={
+                      activeEvent
+                        ? { kind: 'event', slug: activeEvent.slug }
+                        : { kind: 'shop' }
+                    }
+                    onNavigate={onNavigate}
+                  >
+                    <span>
+                      {activeEvent
+                        ? lang === 'bn'
+                          ? 'ক্যাম্পেইন দেখুন'
+                          : 'Explore Campaign'
+                        : lang === 'bn'
+                          ? 'সব পণ্য দেখুন'
+                          : 'Shop Marketplace'}
+                    </span>
+                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  </CommerceCtaLink>
+
+                  <AppLink
+                    to={{ kind: 'product-type', productType: 'book' }}
+                    onNavigate={onNavigate}
+                    className="h-10 px-4 rounded-lg border border-[#E5E4DF] bg-[#FAFAF8] hover:bg-[#EDF5F0] hover:border-[#14532D]/40 text-[#18181B] hover:text-[#14532D] text-xs sm:text-[13px] font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    <BookOpen className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+                    <span>{lang === 'bn' ? 'বইয়ের ভুবন' : 'Browse Books'}</span>
+                  </AppLink>
+
+                  {activeOffer && (
+                    <button
+                      type="button"
+                      onClick={() => onApplyPromoCode?.(activeOffer.code)}
+                      className="h-10 px-3.5 rounded-lg bg-[#FEF6EC] border border-[#F5D5AD] hover:bg-[#FDEBD3] text-[#B45309] text-xs font-bold font-mono-tabular inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <Tag className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{activeOffer.code}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Truthful Commerce Pillars */}
+              <div className="pt-4 border-t border-[#E5E4DF] grid grid-cols-3 gap-3 text-[11.5px] text-[#52525B]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Truck className="w-4 h-4 text-[#14532D] shrink-0" aria-hidden="true" />
+                  <span className="truncate font-medium">
+                    {lang === 'bn' ? '৬৪ জেলায় ডেলিভারি' : '64-District Delivery'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <ShieldCheck className="w-4 h-4 text-[#14532D] shrink-0" aria-hidden="true" />
+                  <span className="truncate font-medium">
+                    {lang === 'bn' ? 'যাচাইকৃত বিক্রেতা' : 'Verified Sellers'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 min-w-0">
+                  <Download className="w-4 h-4 text-[#14532D] shrink-0" aria-hidden="true" />
+                  <span className="truncate font-medium">
+                    {lang === 'bn' ? 'COD, bKash ও ই-বুক' : 'COD, bKash & Digital'}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Visual Plate */}
+            <div className="lg:col-span-5 relative bg-[#F3F2EE] min-h-[220px] sm:min-h-[280px] lg:min-h-full border-t lg:border-t-0 lg:border-l border-[#E5E4DF] flex items-center justify-center overflow-hidden">
+              {activeEvent?.image ? (
+                <img
+                  src={activeEvent.image}
+                  alt={activeEvent.imageAlt || heroTitle}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : featuredProducts[0]?.imageUrl ? (
+                <img
+                  src={featuredProducts[0].imageUrl}
+                  alt={lang === 'bn' ? featuredProducts[0].titleBn : featuredProducts[0].titleEn}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <div className="p-8 text-center space-y-2">
+                  <Layers className="w-10 h-10 text-[#14532D] mx-auto" aria-hidden="true" />
+                  <p className="font-editorial text-lg font-bold text-[#18181B]">
+                    {lang === 'bn' ? 'খাঁটি পণ্য, সরাসরি সংগ্রহ' : 'Curated Bangladeshi Commerce'}
+                  </p>
+                </div>
+              )}
+
+              {heroEvents.length > 1 && (
+                <div className="absolute bottom-3 right-3 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setSlideIdx((i) => (i - 1 + heroEvents.length) % heroEvents.length)}
+                    aria-label="Previous campaign"
+                    className="w-8 h-8 rounded-lg bg-white/90 hover:bg-white text-[#18181B] border border-[#E5E4DF] inline-flex items-center justify-center shadow-xs cursor-pointer"
+                  >
+                    <ChevronLeft className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSlideIdx((i) => (i + 1) % heroEvents.length)}
+                    aria-label="Next campaign"
+                    className="w-8 h-8 rounded-lg bg-white/90 hover:bg-white text-[#18181B] border border-[#E5E4DF] inline-flex items-center justify-center shadow-xs cursor-pointer"
+                  >
+                    <ChevronRight className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
         )}
 
-        {/* 2. Rounded-3xl Campaign Hero Banner Card (Ascenda signature) */}
-        <section aria-label={lang === 'bn' ? 'ফিচার্ড ব্যানার' : 'Featured campaign'}>
-          <div className="relative h-[212px] w-full rounded-[24px] overflow-hidden bg-[#1C2E3F] shadow-[0_10px_28px_rgba(24,24,27,0.12)]">
-            {activeEvent?.image ? (
-              <img
-                src={activeEvent.image}
-                alt={activeEvent.imageAlt || activeEvent.titleEn}
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
-              />
-            ) : (
-              <div className="w-full h-full bg-gradient-to-br from-[#1C2E3F] via-[#243B50] to-[#12202D]" />
-            )}
-
-            {/* Measured dark scrim ensuring WCAG AA readability */}
-            <div className="absolute inset-0 bg-gradient-to-r from-[#0F1B26]/92 via-[#0F1B26]/65 to-[#0F1B26]/15 pointer-events-none" />
-
-            <div className="absolute inset-0 p-5 flex flex-col justify-between">
-              <div className="space-y-1.5 max-w-[86%]">
-                <p className="text-[11px] font-bold tracking-[0.08em] uppercase text-[#F08A55]">
-                  {activeEvent
-                    ? lang === 'bn'
-                      ? 'নতুন সংগ্রহ'
-                      : 'JUST LANDED'
-                    : lang === 'bn'
-                      ? 'নির্বাচিত কালেকশন'
-                      : 'CURATED SHOP'}
+        {/* 2. Visual Category Directory */}
+        {visualCategories.length > 0 && (
+          <section aria-label={lang === 'bn' ? 'জনপ্রিয় বিভাগসমূহ' : 'Shop by Category'} className="space-y-3.5">
+            <div className="flex items-end justify-between gap-3">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#14532D]">
+                  {lang === 'bn' ? 'ক্যাটাগরি ডিরেক্টরি' : 'Category Directory'}
                 </p>
-                <h2
-                  className="font-editorial text-[19px] font-bold text-white leading-[1.24] line-clamp-2"
-                  style={{ textWrap: 'balance' }}
-                >
-                  {activeEvent
-                    ? lang === 'bn'
-                      ? activeEvent.titleBn
-                      : activeEvent.titleEn
-                    : lang === 'bn'
-                      ? 'সেরা বই ও খাঁটি দেশীয় পণ্য'
-                      : 'Curated books & everyday goods'}
+                <h2 className="font-editorial text-xl sm:text-2xl font-bold text-[#18181B] mt-0.5">
+                  {lang === 'bn' ? 'বিভাগ অনুযায়ী খুঁজুন' : 'Shop by Category'}
                 </h2>
-                {activeEvent && (
-                  <p className="text-[11.5px] text-zinc-200/90 line-clamp-1">
-                    {lang === 'bn' ? activeEvent.dateLabelBn : activeEvent.dateLabelEn}
-                  </p>
-                )}
               </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <CommerceCtaLink
-                  variant="shop"
-                  size="sm"
-                  to={{ kind: 'shop' }}
-                  onNavigate={onNavigate}
-                >
-                  <span>{lang === 'bn' ? 'সংগ্রহ দেখুন' : 'Shop Now'}</span>
-                  <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
-                </CommerceCtaLink>
-
-                {heroEvents.length > 1 && (
-                  <div className="flex items-center gap-1.5" role="group" aria-label="Banner slides">
-                    {heroEvents.map((ev, idx) => {
-                      const active = idx === safeSlideIdx;
-                      return (
-                        <button
-                          key={ev.id}
-                          type="button"
-                          onClick={() => setSlideIdx(idx)}
-                          aria-label={`Slide ${idx + 1}`}
-                          aria-pressed={active}
-                          className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                            active ? 'w-5 bg-white' : 'w-1.5 bg-white/45'
-                          }`}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* 3. HelloSquare Rounded-Square Category Strip (Mobile) */}
-        <section aria-label={lang === 'bn' ? 'বিভাগ সমূহ' : 'Categories'}>
-          <div className="flex items-start gap-2.5 overflow-x-auto no-scrollbar -mx-3.5 px-3.5 py-0.5">
-            {mobileCategoryCircles.map((cat) => {
-              const Icon = cat.icon;
-              const isActive = mobileCategoryKey === cat.key;
-              return (
-                <button
-                  key={cat.key}
-                  type="button"
-                  onClick={() => setMobileCategoryKey(cat.key)}
-                  aria-pressed={isActive}
-                  className="flex flex-col items-center gap-1.5 shrink-0 w-[68px] cursor-pointer group"
-                >
-                  <span
-                    className={`w-14 h-14 rounded-[8px] flex items-center justify-center transition-all duration-150 active:scale-95 ${
-                      isActive
-                        ? 'bg-[#F2852A] text-white shadow-[0_6px_16px_rgba(242,133,42,0.28)]'
-                        : 'bg-white text-[#232930] border border-[#DFDDD6] group-hover:border-[#F2852A]'
-                    }`}
-                  >
-                    <Icon className="w-5 h-5" aria-hidden="true" />
-                  </span>
-                  <span
-                    className={`text-[11px] leading-tight text-center truncate w-full ${
-                      isActive ? 'font-bold text-[#F2852A]' : 'font-medium text-[#232930]'
-                    }`}
-                  >
-                    {cat.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* 4. Mobile Editorial Showcases (when 'All' selected) OR Filtered Grid */}
-        {mobileCategoryKey !== 'all' ? (
-          <section
-            aria-label={mobileCategoryCircles.find((c) => c.key === mobileCategoryKey)?.label}
-            className="space-y-3.5"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-editorial text-[19px] font-bold tracking-tight text-zinc-900">
-                {mobileCategoryCircles.find((c) => c.key === mobileCategoryKey)?.label}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setMobileCategoryKey('all')}
-                className="inline-flex items-center gap-0.5 text-[12.5px] font-semibold text-[#1C2E3F] cursor-pointer"
+              <AppLink
+                to={{ kind: 'shop' }}
+                onNavigate={onNavigate}
+                className="text-xs font-semibold text-[#14532D] hover:underline inline-flex items-center gap-1 shrink-0"
               >
-                <span>{lang === 'bn' ? 'সব সেকশন দেখুন' : 'Show all'}</span>
-              </button>
+                <span>{lang === 'bn' ? 'সব বিভাগ' : 'All categories'}</span>
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </AppLink>
             </div>
 
-            {error && <UiProductCard error={error} />}
-
-            {loading ? (
-              <div className="grid grid-cols-2 gap-x-3.5 gap-y-5">
-                {[1, 2, 3, 4].map((idx) => (
-                  <div key={idx} className="space-y-2">
-                    <div className="aspect-[4/4.2] rounded-[20px] bg-[#E8E6DE] animate-pulse" />
-                    <div className="h-3.5 w-3/4 rounded bg-[#E8E6DE] animate-pulse" />
-                    <div className="h-3.5 w-1/2 rounded bg-[#E8E6DE] animate-pulse" />
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2.5 sm:gap-3">
+              {visualCategories.map((cat) => (
+                <AppLink
+                  key={cat.slug}
+                  to={{ kind: 'category', slug: cat.slug }}
+                  onNavigate={onNavigate}
+                  className="bg-white border border-[#E5E4DF] hover:border-[#14532D]/50 hover:bg-[#EDF5F0]/40 rounded-xl p-3 flex flex-col justify-between gap-2 transition-colors group"
+                >
+                  <span className="w-8 h-8 rounded-lg bg-[#EDF5F0] text-[#14532D] inline-flex items-center justify-center">
+                    <Package className="w-4 h-4" aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0">
+                    <p className="text-xs font-bold text-[#18181B] group-hover:text-[#14532D] truncate">
+                      {lang === 'bn' ? cat.nameBn : cat.nameEn}
+                    </p>
+                    <p className="text-[11px] text-[#71717A] font-mono-tabular">
+                      {lang === 'bn'
+                        ? `${formatNumber(cat.count, 'bn')}টি পণ্য`
+                        : `${formatNumber(cat.count, 'en')} items`}
+                    </p>
                   </div>
+                </AppLink>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 3. Active Flash Sales (Automatically Hidden When None Active) */}
+        {isSectionVisible('flash-sale') && (
+          <>
+            <div className="md:hidden">
+              <FlashSaleBanner
+                lang={lang}
+                events={cms.events}
+                offers={cms.offers}
+                onNavigate={onNavigate}
+                onApplyPromoCode={onApplyPromoCode}
+                variant="mobile"
+              />
+            </div>
+            <div className="hidden md:block">
+              <FlashSaleBanner
+                lang={lang}
+                events={cms.events}
+                offers={cms.offers}
+                onNavigate={onNavigate}
+                onApplyPromoCode={onApplyPromoCode}
+                variant="desktop"
+              />
+            </div>
+          </>
+        )}
+
+        {/* 4. Featured Products */}
+        {featuredProducts.length > 0 && (
+          <>
+            <div className="md:hidden">
+              <HomeFeaturedSection
+                products={featuredProducts}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="mobile"
+              />
+            </div>
+            <div className="hidden md:block">
+              <HomeFeaturedSection
+                products={featuredProducts}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="desktop"
+              />
+            </div>
+          </>
+        )}
+
+        {/* 5. New Arrivals Runway */}
+        {newArrivalProducts.length > 0 && (
+          <>
+            <div className="md:hidden">
+              <HomeNewArrivalsSection
+                products={newArrivalProducts}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="mobile"
+              />
+            </div>
+            <div className="hidden md:block">
+              <HomeNewArrivalsSection
+                products={newArrivalProducts}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="desktop"
+              />
+            </div>
+          </>
+        )}
+
+        {/* 6. Verified Seller Stores */}
+        {sellers.length > 0 && (
+          <>
+            <div className="md:hidden">
+              <BestVendorsCarousel
+                sellers={sellers}
+                lang={lang}
+                onNavigate={onNavigate}
+                variant="mobile"
+              />
+            </div>
+            <div className="hidden md:block">
+              <BestVendorsCarousel
+                sellers={sellers}
+                lang={lang}
+                onNavigate={onNavigate}
+                variant="desktop"
+              />
+            </div>
+          </>
+        )}
+
+        {/* 7. Category-Specific Product Showcases */}
+        {mainCategorySections.length > 0 && (
+          <>
+            <div className="md:hidden">
+              <HomeMainCategorySections
+                sections={mainCategorySections}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="mobile"
+              />
+            </div>
+            <div className="hidden md:block">
+              <HomeMainCategorySections
+                sections={mainCategorySections}
+                lang={lang}
+                sellerSlugById={sellerSlugById}
+                recentlyAddedKey={recentlyAddedKey}
+                onNavigate={onNavigate}
+                onAddToCart={onAddToCart}
+                onBuyNow={onBuyNow}
+                variant="desktop"
+              />
+            </div>
+          </>
+        )}
+
+        {/* 8. Recently Viewed Shelf (Only Rendered When Shopper Has Viewed Products) */}
+        {recentlyViewedProducts.length > 0 && (
+          <section aria-label={lang === 'bn' ? 'সম্প্রতি দেখা পণ্য' : 'Recently Viewed'} className="space-y-4">
+            <div className="flex items-end justify-between gap-3 pb-3 border-b border-[#E5E4DF]">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+                <h2 className="font-editorial text-xl font-bold text-[#18181B]">
+                  {lang === 'bn' ? 'সম্প্রতি দেখা পণ্য' : 'Recently Viewed'}
+                </h2>
+              </div>
+              <AppLink
+                to={{ kind: 'shop' }}
+                onNavigate={onNavigate}
+                className="text-xs font-semibold text-[#14532D] hover:underline"
+              >
+                {lang === 'bn' ? 'আরো দেখুন' : 'Continue shopping'}
+              </AppLink>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+              {recentlyViewedProducts.map((item) => (
+                <ProductCard
+                  key={`recent-${item.id}`}
+                  product={item}
+                  sellerSlug={sellerSlugById.get(item.sellerId)}
+                  lang={lang}
+                  compact
+                  recentlyAddedKey={recentlyAddedKey}
+                  onNavigate={onNavigate}
+                  onAddToCart={onAddToCart}
+                  onBuyNow={onBuyNow}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 9. Curated Buying Guides / Journal */}
+        {publishedPosts.length > 0 && (
+          <section aria-label={lang === 'bn' ? 'কেনাকাটার গাইড' : 'Buying Guides'} className="space-y-4">
+            <div className="flex items-end justify-between gap-3 pb-3 border-b border-[#E5E4DF]">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#B45309]">
+                  {lang === 'bn' ? 'জানুন ও বাছাই করুন' : 'Editorial Guides'}
+                </p>
+                <h2 className="font-editorial text-xl sm:text-2xl font-bold text-[#18181B] mt-0.5">
+                  {lang === 'bn' ? 'কেনাকাটার গাইড ও প্রবন্ধ' : 'Buying Guides & Stories'}
+                </h2>
+              </div>
+              <AppLink
+                to={{ kind: 'blog' }}
+                onNavigate={onNavigate}
+                className="text-xs font-semibold text-[#14532D] hover:underline inline-flex items-center gap-1 shrink-0"
+              >
+                <span>{lang === 'bn' ? 'সব গাইড পড়ুন' : 'Read all guides'}</span>
+                <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+              </AppLink>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {publishedPosts.map((post) => (
+                <AppLink
+                  key={post.id}
+                  to={{ kind: 'post', slug: post.slug }}
+                  onNavigate={onNavigate}
+                  className="bg-white border border-[#E5E4DF] hover:border-[#14532D]/45 rounded-xl p-5 flex flex-col justify-between gap-3 transition-colors group"
+                >
+                  <div className="space-y-2">
+                    <span className="text-[11px] font-semibold text-[#14532D]">
+                      {lang === 'bn' ? 'গাইড' : 'Buying Guide'}
+                    </span>
+                    <h3 className="font-editorial text-base font-bold text-[#18181B] group-hover:text-[#14532D] leading-snug line-clamp-2">
+                      {lang === 'bn' ? post.titleBn : post.titleEn}
+                    </h3>
+                    <p className="text-xs text-[#52525B] line-clamp-2 leading-relaxed">
+                      {lang === 'bn' ? post.excerptBn : post.excerptEn}
+                    </p>
+                  </div>
+                  <span className="text-xs font-semibold text-[#14532D] inline-flex items-center gap-1">
+                    <span>{lang === 'bn' ? 'বিস্তারিত পড়ুন' : 'Read guide'}</span>
+                    <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+                  </span>
+                </AppLink>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 10. Full Marketplace Catalog Grid */}
+        <section aria-label={lang === 'bn' ? 'সম্পূর্ণ ক্যাটালগ' : 'Marketplace Catalog'} className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3 pb-3 border-b border-[#E5E4DF]">
+            <div>
+              <p className="text-[11px] font-bold uppercase tracking-[0.08em] text-[#14532D]">
+                {lang === 'bn' ? 'সব পণ্য একসাথে' : 'Complete Catalog'}
+              </p>
+              <h2 className="font-editorial text-xl sm:text-2xl font-bold text-[#18181B] mt-0.5">
+                {lang === 'bn' ? 'সকল পণ্য দেখুন' : 'Explore All Products'}
+              </h2>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center rounded-lg border border-[#E5E4DF] bg-white p-0.5">
+                {deptTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setDeptTab(tab.id)}
+                    aria-pressed={deptTab === tab.id}
+                    className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors cursor-pointer ${
+                      deptTab === tab.id
+                        ? 'bg-[#14532D] text-white'
+                        : 'text-[#52525B] hover:text-[#18181B]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
                 ))}
               </div>
-            ) : mobileFilteredProducts.length === 0 ? (
-              <div className="bg-white rounded-[20px] border border-zinc-200/70 p-6 text-center space-y-2.5">
-                <p className="text-sm font-semibold text-zinc-900">{copy.noResultsTitle}</p>
+
+              <label className="inline-flex items-center gap-1.5 px-2.5 h-8 rounded-lg border border-[#E5E4DF] bg-white text-xs text-[#18181B] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={inStockOnly}
+                  onChange={(e) => onInStockChange(e.target.checked)}
+                  className="accent-[#14532D]"
+                />
+                <span>{lang === 'bn' ? 'স্টকে আছে' : 'In stock'}</span>
+              </label>
+
+              <label htmlFor="home-catalog-sort" className="sr-only">
+                {lang === 'bn' ? 'সাজান' : 'Sort'}
+              </label>
+              <select
+                id="home-catalog-sort"
+                value={sortMode}
+                onChange={(e) =>
+                  onSortChange(e.target.value as 'featured' | 'price_asc' | 'price_desc')
+                }
+                className="h-8 px-2.5 rounded-lg border border-[#E5E4DF] bg-white text-xs font-medium text-[#18181B] cursor-pointer"
+              >
+                <option value="featured">{lang === 'bn' ? 'জনপ্রিয়' : 'Featured'}</option>
+                <option value="price_asc">{lang === 'bn' ? 'কম দাম আগে' : 'Price: Low to High'}</option>
+                <option value="price_desc">{lang === 'bn' ? 'বেশি দাম আগে' : 'Price: High to Low'}</option>
+              </select>
+
+              <div className="hidden sm:inline-flex rounded-lg border border-[#E5E4DF] bg-white p-0.5">
                 <button
                   type="button"
-                  onClick={() => setMobileCategoryKey('all')}
-                  className="h-9 px-4 rounded-full bg-[#1C2E3F] text-white text-xs font-semibold cursor-pointer"
+                  onClick={() => setCatalogLayout('grid')}
+                  aria-label="Grid view"
+                  aria-pressed={catalogLayout === 'grid'}
+                  className={`p-1 rounded cursor-pointer ${
+                    catalogLayout === 'grid' ? 'bg-[#EDF5F0] text-[#14532D]' : 'text-[#71717A]'
+                  }`}
                 >
-                  {copy.resetFilters}
+                  <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCatalogLayout('list')}
+                  aria-label="List view"
+                  aria-pressed={catalogLayout === 'list'}
+                  className={`p-1 rounded cursor-pointer ${
+                    catalogLayout === 'list' ? 'bg-[#EDF5F0] text-[#14532D]' : 'text-[#71717A]'
+                  }`}
+                >
+                  <List className="w-3.5 h-3.5" aria-hidden="true" />
                 </button>
               </div>
-            ) : (
-              <div className="grid grid-cols-2 gap-x-3.5 gap-y-5">
-                {mobileFilteredProducts.slice(0, 8).map((product) => (
+            </div>
+          </div>
+
+          {error && (
+            <div role="alert" className="bg-white border border-red-200 rounded-xl p-5 text-xs text-red-700">
+              {error}
+            </div>
+          )}
+
+          {loading ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5 sm:gap-4">
+              {Array.from({ length: 8 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-xl border border-[#E5E4DF] bg-white overflow-hidden animate-pulse"
+                >
+                  <div className="aspect-[4/3] bg-[#F3F2EE]" />
+                  <div className="p-3.5 space-y-2">
+                    <div className="h-3 w-1/3 bg-[#F3F2EE] rounded" />
+                    <div className="h-4 w-4/5 bg-[#F3F2EE] rounded" />
+                    <div className="h-4 w-1/3 bg-[#F3F2EE] rounded" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : filteredCatalog.length === 0 ? (
+            <div className="bg-white border border-[#E5E4DF] rounded-xl p-8 text-center text-xs text-[#52525B]">
+              {lang === 'bn'
+                ? 'এই বিভাগে বর্তমানে কোনো পণ্য নেই।'
+                : 'No products currently available in this filter.'}
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-3 sm:hidden">
+                {filteredCatalog.slice(0, 12).map((product) => (
                   <MobileProductTile
                     key={product.id}
                     product={product}
@@ -429,741 +771,84 @@ export function StorefrontView({
                   />
                 ))}
               </div>
-            )}
-          </section>
-        ) : (
-          <div className="space-y-7">
-            {error && <UiProductCard error={error} />}
 
-            {loading ? (
-              <div className="space-y-4">
-                <div className="aspect-[16/10] rounded-[22px] bg-[#E8E6DE] animate-pulse" />
-                <div className="grid grid-cols-2 gap-3.5">
-                  <div className="aspect-[4/4.2] rounded-[20px] bg-[#E8E6DE] animate-pulse" />
-                  <div className="aspect-[4/4.2] rounded-[20px] bg-[#E8E6DE] animate-pulse" />
-                </div>
-              </div>
-            ) : (
-              <>
-                <HomeFeaturedSection
-                  products={featuredProducts}
-                  lang={lang}
-                  sellerSlugById={sellerSlugById}
-                  recentlyAddedKey={recentlyAddedKey}
-                  onNavigate={onNavigate}
-                  onAddToCart={onAddToCart}
-                  onBuyNow={onBuyNow}
-                  variant="mobile"
-                />
-
-                <HomeNewArrivalsSection
-                  products={newArrivalProducts}
-                  lang={lang}
-                  sellerSlugById={sellerSlugById}
-                  recentlyAddedKey={recentlyAddedKey}
-                  onNavigate={onNavigate}
-                  onAddToCart={onAddToCart}
-                  onBuyNow={onBuyNow}
-                  variant="mobile"
-                />
-
-                {sellers.length > 0 && (
-                  <BestVendorsCarousel
-                    sellers={sellers}
-                    lang={lang}
-                    onNavigate={onNavigate}
-                    variant="mobile"
-                  />
-                )}
-
-                <HomeMainCategorySections
-                  sections={mainCategorySections}
-                  lang={lang}
-                  sellerSlugById={sellerSlugById}
-                  recentlyAddedKey={recentlyAddedKey}
-                  onNavigate={onNavigate}
-                  onAddToCart={onAddToCart}
-                  onBuyNow={onBuyNow}
-                  variant="mobile"
-                />
-              </>
-            )}
-          </div>
-        )}
-
-        {/* 5. Promo / Offer Callout Card (Dynamic from live CMS offers) */}
-        <section aria-label={lang === 'bn' ? 'বিশেষ অফার' : 'Featured offer'}>
-          <AppLink
-            to={{ kind: 'offers' }}
-            onNavigate={onNavigate}
-            className="bg-white rounded-[22px] p-4 border border-zinc-200/70 shadow-2xs flex items-center gap-3.5 active:scale-[0.99] transition-transform"
-          >
-            <span className="w-11 h-11 rounded-full bg-[#F8EAE2] text-[#B45324] flex items-center justify-center shrink-0">
-              <Sparkles className="w-5 h-5" aria-hidden="true" />
-            </span>
-
-            <div className="min-w-0 flex-1">
-              <p className="text-[14px] font-bold text-zinc-900 leading-snug line-clamp-1">
-                {activeOffer
-                  ? lang === 'bn'
-                    ? activeOffer.titleBn
-                    : activeOffer.titleEn
-                  : lang === 'bn'
-                    ? 'চলমান অফার ও প্রোমো কোড'
-                    : 'Active deals & promo codes'}
-              </p>
-              <p className="text-xs text-zinc-500 mt-0.5 line-clamp-1">
-                {activeOffer
-                  ? `${lang === 'bn' ? 'কোড:' : 'Code:'} ${activeOffer.code} · ${
-                      activeOffer.discountType === 'PERCENT'
-                        ? `${formatNumber(activeOffer.discountValue, lang)}%`
-                        : formatCurrencyBdt(activeOffer.discountValue, lang)
-                    } ${lang === 'bn' ? 'ছাড়' : 'OFF'}`
-                  : lang === 'bn'
-                    ? 'চেকআউটে প্রোমো কোড ব্যবহার করে সাশ্রয় করুন'
-                    : 'Apply live discount codes directly at checkout'}
-              </p>
-            </div>
-
-            <span
-              aria-hidden="true"
-              className="w-10 h-10 rounded-full bg-[#1C2E3F] text-white flex items-center justify-center shrink-0"
-            >
-              <ArrowUpRight className="w-4 h-4" />
-            </span>
-          </AppLink>
-        </section>
-
-        {/* 6. From the Journal Horizontal Rail (Dynamic from live CMS posts) */}
-        {publishedPosts.length > 0 && (
-          <section aria-label={lang === 'bn' ? 'ব্লগ ও গাইড' : 'From the journal'} className="space-y-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="font-editorial text-[19px] font-bold tracking-tight text-zinc-900">
-                {lang === 'bn' ? 'ব্লগ ও গাইড' : 'From the journal'}
-              </h2>
-              <AppLink
-                to={{ kind: 'blog' }}
-                onNavigate={onNavigate}
-                className="inline-flex items-center gap-0.5 text-[13px] font-semibold text-[#1C2E3F] hover:text-zinc-900 shrink-0"
-              >
-                <span>{lang === 'bn' ? 'সব দেখুন' : 'See all'}</span>
-                <ChevronRight className="w-4 h-4" aria-hidden="true" />
-              </AppLink>
-            </div>
-
-            <div className="flex gap-3.5 overflow-x-auto no-scrollbar -mx-4 px-4 pb-1">
-              {publishedPosts.map((post) => {
-                const bodyWords = (lang === 'bn' ? post.contentBn : post.contentEn)
-                  .trim()
-                  .split(/\s+/)
-                  .filter(Boolean).length;
-                const readMinutes = Math.max(1, Math.round(bodyWords / 180));
-                return (
-                  <AppLink
-                    key={post.id}
-                    to={{ kind: 'post', slug: post.slug }}
-                    onNavigate={onNavigate}
-                    className="w-[248px] shrink-0 bg-white rounded-[20px] overflow-hidden border border-zinc-200/70 shadow-2xs flex flex-col active:scale-[0.99] transition-transform"
-                  >
-                    <div className="h-[124px] w-full bg-[#ECEAE2] overflow-hidden">
-                      {post.coverImage ? (
-                        <img
-                          src={post.coverImage}
-                          alt={lang === 'bn' ? post.titleBn : post.titleEn}
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-[#1C2E3F] to-zinc-800 p-4 flex items-end">
-                          <span className="font-editorial text-sm font-bold text-white/90 line-clamp-2">
-                            {lang === 'bn' ? post.titleBn : post.titleEn}
-                          </span>
-                        </div>
-                      )}
-                    </div>
-                    <div className="p-3.5 space-y-1">
-                      <p className="text-[10.5px] font-bold uppercase tracking-wider text-[#B45324] truncate">
-                        {localizeDigits(post.authorName, lang)} · {formatNumber(readMinutes, lang)}{' '}
-                        {lang === 'bn' ? 'মিনিট' : 'MIN'}
-                      </p>
-                      <h3 className="text-[14px] font-bold text-zinc-900 leading-snug line-clamp-2">
-                        {lang === 'bn' ? post.titleBn : post.titleEn}
-                      </h3>
-                    </div>
-                  </AppLink>
-                );
-              })}
-            </div>
-          </section>
-        )}
-      </div>
-
-      {/* =================================================================== */}
-      {/* DESKTOP STOREFRONT (HelloSquare Warm Ivory #FAF8F3 Architecture)    */}
-      {/* =================================================================== */}
-      <div className="hidden md:block max-w-[1280px] mx-auto px-6 pt-5 space-y-10">
-        {/* TOP STRIP: Live Seasonal Countdown Flash Sale Banner */}
-        {isSectionVisible('flash-sale') && (
-          <FlashSaleBanner
-            lang={lang}
-            events={cms.events}
-            offers={cms.offers}
-            onNavigate={onNavigate}
-            onApplyPromoCode={onApplyPromoCode}
-            variant="desktop"
-          />
-        )}
-
-        {/* SECTION 1: HelloSquare Split Hero Banner (8-col Carousel + 4-col Secondary Promo Card) */}
-        {isSectionVisible('hero') && (
-          <section
-            aria-label={lang === 'bn' ? 'হোমপেজ হিরো' : 'Featured collection'}
-            className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch"
-          >
-            {/* Primary 8-col Carousel */}
-            <div className="lg:col-span-8 relative h-[340px] lg:h-[372px] rounded-[6px] overflow-hidden bg-[#05211F] border border-[#DFDDD6] group">
-              {activeEvent?.image ? (
-                <img
-                  src={activeEvent.image}
-                  alt={activeEvent.imageAlt || activeEvent.titleEn}
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover transition-opacity duration-300"
-                />
-              ) : (
-                <div className="w-full h-full bg-gradient-to-br from-[#05211F] via-[#0D5652] to-[#05211F]" />
-              )}
-
-              <div className="absolute inset-0 bg-gradient-to-r from-[#05211F]/92 via-[#05211F]/65 to-transparent pointer-events-none" />
-
-              <div className="absolute inset-0 px-14 py-8 lg:px-16 lg:py-10 flex flex-col justify-between max-w-[78%]">
-                <div className="space-y-3">
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[3px] bg-[#F2852A] text-white text-[11px] font-bold uppercase tracking-wider">
-                    {activeEvent
-                      ? lang === 'bn'
-                        ? activeEvent.dateLabelBn || 'স্পেশাল ক্যাম্পেইন'
-                        : activeEvent.dateLabelEn || 'Featured Campaign'
-                      : lang === 'bn'
-                        ? 'বই · ডিজিটাল · দেশীয় পণ্য'
-                        : 'Books · Digital · Essentials'}
-                  </span>
-
-                  <h1
-                    className="font-editorial text-3xl lg:text-[2.35rem] font-bold tracking-tight text-white leading-[1.18]"
-                    style={{ textWrap: 'balance' }}
-                  >
-                    {activeEvent
-                      ? lang === 'bn'
-                        ? activeEvent.titleBn
-                        : activeEvent.titleEn
-                      : lang === 'bn'
-                        ? 'নির্বাচিত বই ও খাঁটি দেশীয় পণ্যের আধুনিক শপ'
-                        : 'Curated books, digital files, and everyday essentials'}
-                  </h1>
-
-                  <p className="text-sm text-white/85 line-clamp-2 max-w-md">
-                    {activeEvent
-                      ? lang === 'bn'
-                        ? activeEvent.descBn || 'দেশজুড়ে দ্রুত ডেলিভারি ও যাচাইকৃত বিক্রেতা।'
-                        : activeEvent.descEn || 'Nationwide fast delivery with verified sellers across Bangladesh.'
-                      : lang === 'bn'
-                        ? 'সারা বাংলাদেশে ক্যাশ অন ডেলিভারি ও নিরাপদ অনলাইন পেমেন্ট সুবিধা।'
-                        : 'Cash on Delivery across Bangladesh with verified vendors and instant checkout.'}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <CommerceCtaLink
-                    variant="shop"
-                    size="md"
-                    to={{ kind: 'shop' }}
-                    onNavigate={onNavigate}
-                  >
-                    <span>{lang === 'bn' ? 'এখনই শপিং করুন' : 'Shop Now'}</span>
-                    <ArrowRight className="w-4 h-4" aria-hidden="true" />
-                  </CommerceCtaLink>
-
-                  <AppLink
-                    to={activeEvent ? { kind: 'event', slug: activeEvent.slug } : { kind: 'offers' }}
-                    onNavigate={onNavigate}
-                    className="inline-flex items-center gap-1.5 h-10 px-4 rounded-[4px] bg-white/12 hover:bg-white/20 text-white border border-white/25 text-xs font-semibold transition-colors whitespace-nowrap"
-                  >
-                    <span>
-                      {activeEvent
-                        ? lang === 'bn'
-                          ? 'ক্যাম্পেইন দেখুন'
-                          : 'View Campaign'
-                        : lang === 'bn'
-                          ? 'অফার জোন'
-                          : 'Offer Zone'}
-                    </span>
-                  </AppLink>
-                </div>
-              </div>
-
-              {/* Left / Right Carousel Arrows & Dots */}
-              {heroEvents.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    aria-label="Previous slide"
-                    onClick={() =>
-                      setSlideIdx((prev) => (prev - 1 + heroEvents.length) % heroEvents.length)
-                    }
-                    className="absolute left-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 hover:bg-[#F2852A] text-[#232930] hover:text-white flex items-center justify-center shadow-md transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="Next slide"
-                    onClick={() => setSlideIdx((prev) => (prev + 1) % heroEvents.length)}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-white/90 hover:bg-[#F2852A] text-[#232930] hover:text-white flex items-center justify-center shadow-md transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-4 h-4" />
-                  </button>
-                  <div className="absolute bottom-4 right-5 flex items-center gap-1.5">
-                    {heroEvents.map((ev, idx) => (
-                      <button
-                        key={ev.id}
-                        type="button"
-                        onClick={() => setSlideIdx(idx)}
-                        aria-label={`Slide ${idx + 1}`}
-                        className={`h-2 rounded-full transition-all cursor-pointer ${
-                          idx === safeSlideIdx ? 'w-6 bg-[#F2852A]' : 'w-2 bg-white/55 hover:bg-white'
-                        }`}
-                      />
-                    ))}
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* Secondary 4-col Promo Card (HelloSquare right hero spotlight) */}
-            <div className="lg:col-span-4 rounded-[6px] border border-[#DFDDD6] bg-white p-6 flex flex-col justify-between gap-4 relative overflow-hidden">
-              <div className="space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-[3px] bg-[#FEF3E8] text-[#D96F17] text-[11px] font-bold uppercase tracking-wider">
-                    <Sparkles className="w-3 h-3" aria-hidden="true" />
-                    {lang === 'bn' ? 'অফার জোন' : 'Deal Spotlight'}
-                  </span>
-                  {activeOffer && (
-                    <span className="px-2 py-0.5 rounded-[3px] bg-[#32B97E] text-white text-[11px] font-bold font-mono-tabular">
-                      {activeOffer.discountType === 'PERCENT'
-                        ? `${formatNumber(activeOffer.discountValue, lang)}% OFF`
-                        : `${formatCurrencyBdt(activeOffer.discountValue, lang)} OFF`}
-                    </span>
-                  )}
-                </div>
-
-                <h2 className="font-editorial text-xl font-bold text-[#232930] leading-snug">
-                  {activeOffer
-                    ? lang === 'bn'
-                      ? activeOffer.titleBn
-                      : activeOffer.titleEn
-                    : lang === 'bn'
-                      ? 'প্রোমো কোডে বিশেষ ছাড় ও কম্বো অফার'
-                      : 'Exclusive Promo Codes & Bundle Savings'}
-                </h2>
-
-                <p className="text-xs text-[#646464] leading-relaxed">
-                  {activeOffer
-                    ? lang === 'bn'
-                      ? activeOffer.descriptionBn || 'চেকআউটে কোডটি ব্যবহার করে তাৎক্ষণিক ছাড় উপভোগ করুন।'
-                      : activeOffer.descriptionEn || 'Apply this verified code at checkout for instant savings.'
-                    : lang === 'bn'
-                      ? 'ঢাকায় ২৪ ঘণ্টায় এবং সারাদেশে ৪৮-৭২ ঘণ্টায় নিরাপদ হোম ডেলিভারি।'
-                      : 'Fast 24h Dhaka Metro & 48-72h nationwide home delivery with Cash on Delivery.'}
-                </p>
-
-                {activeOffer && (
-                  <div className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-[4px] bg-[#FAF8F3] border border-dashed border-[#F2852A]">
-                    <div>
-                      <p className="text-[10px] uppercase tracking-wider text-[#646464]">
-                        {lang === 'bn' ? 'কুপন কোড' : 'Coupon Code'}
-                      </p>
-                      <p className="font-mono-tabular text-sm font-bold text-[#232930]">
-                        {activeOffer.code}
-                      </p>
-                    </div>
-                    {onApplyPromoCode && (
-                      <button
-                        type="button"
-                        onClick={() => onApplyPromoCode(activeOffer.code)}
-                        className="px-3 py-1.5 rounded-[4px] bg-[#F2852A] hover:bg-[#D96F17] text-white text-xs font-semibold cursor-pointer"
-                      >
-                        {lang === 'bn' ? 'প্রয়োগ করুন' : 'Claim'}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="pt-3 border-t border-[#ECEAE3] grid grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded-[4px] bg-[#FAF8F3] p-2.5">
-                  <p className="font-bold text-[#232930]">
-                    {lang === 'bn' ? 'ক্যাশ অন ডেলিভারি' : 'Cash on Delivery'}
-                  </p>
-                  <p className="text-[#646464] mt-0.5">
-                    {lang === 'bn' ? '৬৪ জেলায় ডেলিভারি' : 'All 64 Districts'}
-                  </p>
-                </div>
-                <div className="rounded-[4px] bg-[#FAF8F3] p-2.5">
-                  <p className="font-bold text-[#232930]">
-                    {lang === 'bn' ? '১০০% আসল পণ্য' : '100% Authentic'}
-                  </p>
-                  <p className="text-[#646464] mt-0.5">
-                    {lang === 'bn' ? 'যাচাইকৃত বিক্রেতা' : 'Verified Sellers'}
-                  </p>
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
-
-        {/* SECTION 1B: HelloSquare Centered Featured Categories Strip */}
-        {categories.length > 0 && (
-          <section aria-label={lang === 'bn' ? 'জনপ্রিয় ক্যাটাগরি' : 'Featured Categories'} className="space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div className="flex-1 hidden sm:block h-px bg-[#DFDDD6]" />
-              <h2 className="font-editorial text-xl font-bold text-[#232930] tracking-tight text-center">
-                {lang === 'bn' ? 'জনপ্রিয় ক্যাটাগরি' : 'Featured Categories'}
-              </h2>
-              <div className="flex-1 hidden sm:block h-px bg-[#DFDDD6]" />
-            </div>
-
-            <div className="grid grid-cols-4 lg:grid-cols-6 xl:grid-cols-8 gap-3">
-              {categories
-                .filter((c) => c.slug && c.slug !== 'common')
-                .slice(0, 8)
-                .map((cat) => {
-                  const sampleProduct = showcaseSource.find(
-                    (p) => p.categorySlug === cat.slug && p.imageUrl
-                  );
-                  return (
-                    <AppLink
-                      key={cat.slug}
-                      to={{ kind: 'category', slug: cat.slug }}
-                      onNavigate={onNavigate}
-                      className="group bg-white rounded-[6px] border border-[#DFDDD6] hover:border-[#F2852A] p-3 flex flex-col items-center text-center gap-2 transition-all hover:shadow-sm"
-                    >
-                      <div className="w-16 h-16 rounded-[6px] bg-[#FAF8F3] overflow-hidden border border-[#ECEAE3] flex items-center justify-center">
-                        {sampleProduct?.imageUrl ? (
-                          <img
-                            src={sampleProduct.imageUrl}
-                            alt={lang === 'bn' ? cat.nameBn : cat.nameEn}
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
-                          />
-                        ) : (
-                          <Package className="w-6 h-6 text-[#F2852A]" aria-hidden="true" />
-                        )}
-                      </div>
-                      <span className="text-xs font-semibold text-[#232930] group-hover:text-[#F2852A] line-clamp-1">
-                        {lang === 'bn' ? cat.nameBn : cat.nameEn}
-                      </span>
-                      <span className="text-[10.5px] text-[#646464] font-mono-tabular">
-                        {formatNumber(cat.count, lang)} {lang === 'bn' ? 'পণ্য' : 'items'}
-                      </span>
-                    </AppLink>
-                  );
-                })}
-            </div>
-          </section>
-        )}
-
-        {/* SECTION 2A: Featured Products — Asymmetric Editorial Bento Showcase */}
-        {isSectionVisible('spotlight-shelf') && featuredProducts.length > 0 && (
-          <HomeFeaturedSection
-            products={featuredProducts}
-            lang={lang}
-            sellerSlugById={sellerSlugById}
-            recentlyAddedKey={recentlyAddedKey}
-            onNavigate={onNavigate}
-            onAddToCart={onAddToCart}
-            onBuyNow={onBuyNow}
-            variant="desktop"
-          />
-        )}
-
-        {/* SECTION 2B: New Arrivals — Deep Ink Architectural Runway Carousel */}
-        {newArrivalProducts.length > 0 && (
-          <HomeNewArrivalsSection
-            products={newArrivalProducts}
-            lang={lang}
-            sellerSlugById={sellerSlugById}
-            recentlyAddedKey={recentlyAddedKey}
-            onNavigate={onNavigate}
-            onAddToCart={onAddToCart}
-            onBuyNow={onBuyNow}
-            variant="desktop"
-          />
-        )}
-
-        {/* SECTION 2C: Best Performing Vendors Card Carousel (Desktop) */}
-        {sellers.length > 0 && (
-          <BestVendorsCarousel
-            sellers={sellers}
-            lang={lang}
-            onNavigate={onNavigate}
-            variant="desktop"
-          />
-        )}
-
-        {/* SECTION 2D: Main Category Sections — Distinct Layout Architecture Per Category */}
-        {mainCategorySections.length > 0 && (
-          <HomeMainCategorySections
-            sections={mainCategorySections}
-            lang={lang}
-            sellerSlugById={sellerSlugById}
-            recentlyAddedKey={recentlyAddedKey}
-            onNavigate={onNavigate}
-            onAddToCart={onAddToCart}
-            onBuyNow={onBuyNow}
-            variant="desktop"
-          />
-        )}
-
-        {/* SECTION 3: Interactive Filterable Catalog */}
-        <section id="marketplace-catalog" className="space-y-6">
-          <div className="flex flex-col gap-4 pb-4 border-b border-zinc-200/80">
-            <div className="flex flex-wrap items-baseline justify-between gap-2">
-              <h2 className="font-editorial text-2xl font-bold tracking-tight text-zinc-900">
-                {lang === 'bn' ? 'সকল পণ্য' : 'Catalog'}
-              </h2>
-              <p className="text-xs text-zinc-500 font-mono-tabular">
-                {loading
-                  ? lang === 'bn'
-                    ? 'লোড হচ্ছে...'
-                    : 'Loading...'
-                  : lang === 'bn'
-                    ? `${formatNumber(filteredCatalog.length, 'bn')}টি পণ্য`
-                    : `${formatNumber(filteredCatalog.length, 'en')} items`}
-              </p>
-            </div>
-
-            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div
-                role="tablist"
-                aria-label={lang === 'bn' ? 'বিভাগ ফিল্টার' : 'Filter by department'}
-                className="inline-flex items-center p-1 bg-zinc-100 border border-zinc-200/80 rounded-xl self-start overflow-x-auto max-w-full"
+                className={
+                  catalogLayout === 'list'
+                    ? 'hidden sm:flex sm:flex-col gap-3'
+                    : 'hidden sm:grid sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4'
+                }
               >
-                {deptTabs.map((tab) => {
-                  const active = deptTab === tab.id;
-                  return (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setDeptTab(tab.id)}
-                      className={`px-3.5 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        active
-                          ? 'bg-white text-zinc-900 shadow-xs'
-                          : 'text-zinc-600 hover:text-zinc-900'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  );
-                })}
+                {filteredCatalog.slice(0, 16).map((product) => (
+                  <ProductCard
+                    key={product.id}
+                    product={product}
+                    sellerSlug={sellerSlugById.get(product.sellerId)}
+                    lang={lang}
+                    layout={catalogLayout}
+                    recentlyAddedKey={recentlyAddedKey}
+                    onNavigate={onNavigate}
+                    onAddToCart={onAddToCart}
+                    onBuyNow={onBuyNow}
+                  />
+                ))}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5">
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (searchQuery.trim()) {
-                      void api.trackTelemetry('search', searchQuery.trim());
-                      onNavigate({ kind: 'search', query: searchQuery.trim() });
-                    }
-                  }}
-                  className="relative w-60"
-                >
-                  <label htmlFor="home-catalog-search" className="sr-only">
-                    {copy.searchPlaceholder}
-                  </label>
-                  <Search
-                    className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                    aria-hidden="true"
-                  />
-                  <input
-                    id="home-catalog-search"
-                    type="search"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder={lang === 'bn' ? 'পণ্য খুঁজুন...' : 'Search products...'}
-                    className="w-full h-9 pl-8 pr-7 bg-white border border-zinc-200 focus:border-zinc-900 rounded-lg text-xs text-zinc-900 placeholder:text-zinc-400 focus:outline-none transition-colors"
-                  />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      onClick={() => setSearchQuery('')}
-                      aria-label="Clear filter"
-                      className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 text-zinc-400 hover:text-zinc-900 cursor-pointer"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                </form>
-
-                <label className="inline-flex items-center gap-2 h-9 px-3 bg-white border border-zinc-200 rounded-lg text-xs font-medium text-zinc-700 cursor-pointer select-none whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={inStockOnly}
-                    onChange={(e) => onInStockChange(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-zinc-900 rounded cursor-pointer"
-                  />
-                  <span>{copy.inStockOnly}</span>
-                </label>
-
-                <div className="inline-flex items-center gap-1.5">
-                  <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-500" aria-hidden="true" />
-                  <label htmlFor="catalog-sort" className="sr-only">
-                    Sort catalog
-                  </label>
-                  <select
-                    id="catalog-sort"
-                    value={sortMode}
-                    onChange={(e) =>
-                      onSortChange(e.target.value as 'featured' | 'price_asc' | 'price_desc')
-                    }
-                    className="h-9 px-3 bg-white border border-zinc-200 focus:border-zinc-900 rounded-lg text-xs font-medium text-zinc-900 focus:outline-none cursor-pointer"
-                  >
-                    <option value="featured">{copy.sortFeatured}</option>
-                    <option value="price_asc">{copy.sortPriceAsc}</option>
-                    <option value="price_desc">{copy.sortPriceDesc}</option>
-                  </select>
-                </div>
-
-                <div
-                  role="group"
-                  aria-label={lang === 'bn' ? 'ভিউ লেআউট' : 'View layout'}
-                  className="inline-flex items-center rounded-lg border border-zinc-200 bg-zinc-100 p-0.5"
-                >
-                  <button
-                    type="button"
-                    onClick={() => setCatalogLayout('grid')}
-                    aria-pressed={catalogLayout === 'grid'}
-                    aria-label={lang === 'bn' ? 'গ্রিড ভিউ' : 'Grid view'}
-                    className={`h-7 w-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
-                      catalogLayout === 'grid'
-                        ? 'bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:text-zinc-900'
-                    }`}
-                  >
-                    <LayoutGrid className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCatalogLayout('list')}
-                    aria-pressed={catalogLayout === 'list'}
-                    aria-label={lang === 'bn' ? 'লিস্ট ভিউ' : 'List view'}
-                    className={`h-7 w-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
-                      catalogLayout === 'list'
-                        ? 'bg-white text-zinc-900 shadow-xs'
-                        : 'text-zinc-500 hover:text-zinc-900'
-                    }`}
-                  >
-                    <List className="w-3.5 h-3.5" aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {error && <UiProductCard error={error} />}
-
-          {loading ? (
-            <div
-              className={
-                catalogLayout === 'list'
-                  ? 'grid grid-cols-1 lg:grid-cols-2 gap-5'
-                  : 'grid grid-cols-2 lg:grid-cols-4 gap-6'
-              }
-            >
-              {[1, 2, 3, 4, 5, 6, 7, 8].map((idx) => (
-                <UiProductCard key={idx} loading layout={catalogLayout} />
-              ))}
-            </div>
-          ) : filteredCatalog.length === 0 ? (
-            <div className="bg-white border border-zinc-200/80 rounded-2xl p-12 text-center space-y-3">
-              <p className="font-editorial text-lg font-semibold text-zinc-900">
-                {copy.noResultsTitle}
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  setDeptTab('all');
-                  setSearchQuery('');
-                  onInStockChange(false);
-                }}
-                className="inline-flex items-center px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium rounded-lg transition-colors cursor-pointer"
-              >
-                {copy.resetFilters}
-              </button>
-            </div>
-          ) : (
-            <div
-              className={
-                catalogLayout === 'list'
-                  ? 'grid grid-cols-1 lg:grid-cols-2 gap-5'
-                  : 'grid grid-cols-2 lg:grid-cols-4 gap-6'
-              }
-            >
-              {filteredCatalog.map((product) => (
-                <ProductCard
-                  key={product.id}
-                  product={product}
-                  sellerSlug={sellerSlugById.get(product.sellerId)}
-                  lang={lang}
-                  layout={catalogLayout}
-                  recentlyAddedKey={recentlyAddedKey}
+              <div className="pt-2 flex justify-center">
+                <CommerceCtaLink
+                  variant="cart"
+                  size="md"
+                  to={{ kind: 'shop' }}
                   onNavigate={onNavigate}
-                  onAddToCart={onAddToCart}
-                  onBuyNow={onBuyNow}
-                />
-              ))}
-            </div>
+                >
+                  <Sparkles className="w-4 h-4" aria-hidden="true" />
+                  <span>
+                    {lang === 'bn'
+                      ? 'উন্নত ফিল্টারসহ সম্পূর্ণ ক্যাটালগ দেখুন'
+                      : 'Open Full Catalog with Filters'}
+                  </span>
+                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                </CommerceCtaLink>
+              </div>
+            </>
           )}
         </section>
 
-        {/* SECTION 4: Studio Reusable Component Blocks */}
-        {reusableBlocks.length > 0 && (
-          <section aria-label="Featured guarantees" className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {reusableBlocks.slice(0, 2).map((blk) => (
-              <div
-                key={blk.id}
-                className={`rounded-2xl p-6 border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
-                  blk.tone === 'dark'
-                    ? 'bg-zinc-900 border-zinc-800 text-white'
-                    : blk.tone === 'warm'
-                      ? 'bg-[#FBF8F3] border-[#E8E2D5] text-zinc-900'
-                      : 'bg-white border-zinc-200/80 text-zinc-900'
-                }`}
+        {/* Active Promo Strip (Only When Real Promo Exists) */}
+        {activeOffer && (
+          <section className="bg-[#EDF5F0] border border-[#C5DFCF] rounded-2xl p-5 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <p className="text-[11px] font-bold uppercase tracking-wider text-[#14532D]">
+                {lang === 'bn' ? 'সক্রিয় ডিসকাউন্ট কুপন' : 'Active Store Coupon'}
+              </p>
+              <h3 className="font-editorial text-lg font-bold text-[#18181B]">
+                {lang === 'bn' ? activeOffer.titleBn : activeOffer.titleEn}
+              </h3>
+              {activeOffer.minOrderBdt > 0 && (
+                <p className="text-xs text-[#52525B] font-mono-tabular">
+                  {lang === 'bn'
+                    ? `সর্বনিম্ন অর্ডার ${formatCurrencyBdt(activeOffer.minOrderBdt, 'bn')}`
+                    : `Minimum order ${formatCurrencyBdt(activeOffer.minOrderBdt, 'en')}`}
+                </p>
+              )}
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => onApplyPromoCode?.(activeOffer.code)}
+                className="h-10 px-4 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-bold font-mono-tabular inline-flex items-center gap-1.5 cursor-pointer"
               >
-                <div className="space-y-1">
-                  <h3 className="font-editorial text-base font-bold">
-                    {lang === 'bn' ? blk.headingBn : blk.headingEn}
-                  </h3>
-                  <p className={`text-xs ${blk.tone === 'dark' ? 'text-zinc-300' : 'text-zinc-500'}`}>
-                    {lang === 'bn' ? blk.bodyBn : blk.bodyEn}
-                  </p>
-                </div>
-                {blk.ctaLabel && blk.ctaHref && (
-                  <AppLink
-                    to={parseAppRoute(blk.ctaHref)}
-                    onNavigate={onNavigate}
-                    className={`px-4 py-2 rounded-lg text-xs font-medium whitespace-nowrap shrink-0 ${
-                      blk.tone === 'dark'
-                        ? 'bg-white text-zinc-900 hover:bg-zinc-100'
-                        : 'bg-zinc-900 text-white hover:bg-zinc-800'
-                    }`}
-                  >
-                    {localizeCtaText(blk.ctaLabel, lang)}
-                  </AppLink>
-                )}
-              </div>
-            ))}
+                <Tag className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{activeOffer.code}</span>
+              </button>
+              <AppLink
+                to={{ kind: 'offers' }}
+                onNavigate={onNavigate}
+                className="h-10 px-3.5 rounded-lg bg-white border border-[#C5DFCF] text-[#14532D] text-xs font-semibold inline-flex items-center"
+              >
+                {localizeCtaText('All Offers', lang)}
+              </AppLink>
+            </div>
           </section>
         )}
       </div>

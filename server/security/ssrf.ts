@@ -1,4 +1,6 @@
 import dns from 'node:dns/promises';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 
 function ipv4ToInt(ip: string): number | null {
@@ -235,9 +237,12 @@ export async function readBoundedResponseText(res: Response, maxBytes = 1024 * 1
 }
 
 /**
- * SSRF-hardened fetch wrapper: resolves DNS to reject private/metadata IPs
- * and disables HTTP redirects (`redirect: 'error'`) so 302 responses cannot
- * pivot into localhost or 169.254.169.254 (fixes HIGH-07 & C08).
+ * SSRF-hardened outbound HTTP client (HIGH-07 & C08):
+ * 1. Validates URL protocol, credentials, hostname, allowlist, and DNS A/AAAA resolution.
+ * 2. Pins the TCP/TLS socket connection directly to the already-validated public IP via
+ *    custom `lookup` (eliminating DNS rebinding TOCTOU between validation and connect).
+ * 3. Rejects all HTTP 3xx redirects so an attacker cannot bounce to localhost/169.254.169.254.
+ * 4. Enforces strict timeout AND streamed response byte cap even on chunked responses without Content-Length.
  */
 export async function safeOutboundFetch(
   rawUrl: string,
@@ -248,16 +253,170 @@ export async function safeOutboundFetch(
   if (!check.valid) {
     throw new Error(check.error || 'Blocked unsafe outbound URL');
   }
-  const timeoutMs = options.timeoutMs ?? 8000;
-  const response = await fetch(check.normalizedUrl, {
-    ...init,
-    redirect: 'error',
-    signal: init.signal ?? AbortSignal.timeout(timeoutMs),
-  });
-  const maxBytes = options.maxResponseBytes ?? 2 * 1024 * 1024;
-  const contentLen = Number(response.headers.get('content-length') || 0);
-  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
-    throw new Error(`Outbound response content-length (${contentLen}) exceeded limit (${maxBytes}).`);
+
+  const parsed = new URL(check.normalizedUrl);
+  const pinnedIp = check.resolvedIps && check.resolvedIps.length > 0 ? check.resolvedIps[0] : null;
+  if (pinnedIp && isPrivateOrReservedIp(pinnedIp)) {
+    throw new Error(`Blocked connection to private/reserved IP (${pinnedIp}).`);
   }
-  return response;
+
+  const timeoutMs = options.timeoutMs ?? 8000;
+  const maxBytes = options.maxResponseBytes ?? 2 * 1024 * 1024;
+  const isHttps = parsed.protocol === 'https:';
+  const transport = isHttps ? https : http;
+
+  // Normalize headers
+  const headersObj: Record<string, string> = {};
+  if (init.headers) {
+    const h = new Headers(init.headers);
+    h.forEach((value, key) => {
+      headersObj[key] = value;
+    });
+  }
+  if (!headersObj.host && !headersObj.Host) {
+    headersObj.Host = parsed.host;
+  }
+
+  let bodyBuf: Buffer | null = null;
+  if (init.body !== undefined && init.body !== null) {
+    if (typeof init.body === 'string') {
+      bodyBuf = Buffer.from(init.body, 'utf8');
+    } else if (init.body instanceof Uint8Array) {
+      bodyBuf = Buffer.from(init.body);
+    } else if (init.body instanceof ArrayBuffer) {
+      bodyBuf = Buffer.from(init.body);
+    } else if (init.body instanceof URLSearchParams) {
+      bodyBuf = Buffer.from(init.body.toString(), 'utf8');
+    } else {
+      bodyBuf = Buffer.from(String(init.body), 'utf8');
+    }
+    if (!headersObj['content-length'] && !headersObj['Content-Length']) {
+      headersObj['Content-Length'] = String(bodyBuf.byteLength);
+    }
+  }
+
+  return await new Promise<Response>((resolve, reject) => {
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    const pinnedFamily = pinnedIp ? (net.isIP(pinnedIp) === 6 ? 6 : 4) : undefined;
+    const customLookup: http.ClientRequestArgs['lookup'] = pinnedIp
+      ? (_host, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          const allRequested = typeof opts === 'object' && opts !== null && Boolean(opts.all);
+          if (allRequested) {
+            (callback as (err: NodeJS.ErrnoException | null, addresses: Array<{ address: string; family: number }>) => void)(
+              null,
+              [{ address: pinnedIp, family: pinnedFamily || 4 }]
+            );
+          } else {
+            (callback as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+              null,
+              pinnedIp,
+              pinnedFamily || 4
+            );
+          }
+        }
+      : undefined;
+
+    const req = transport.request(
+      {
+        protocol: parsed.protocol,
+        hostname: parsed.hostname,
+        port: parsed.port || (isHttps ? 443 : 80),
+        path: `${parsed.pathname}${parsed.search}`,
+        method: (init.method || 'GET').toUpperCase(),
+        headers: headersObj,
+        timeout: timeoutMs,
+        ...(customLookup ? { lookup: customLookup } : {}),
+        ...(isHttps ? { servername: parsed.hostname } : {}),
+      },
+      (res) => {
+        const statusCode = res.statusCode ?? 502;
+        if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
+          res.destroy();
+          finishErr(new Error(`Outbound HTTP redirect (${statusCode}) is blocked for SSRF protection.`));
+          return;
+        }
+
+        const contentLen = Number(res.headers['content-length'] || 0);
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          res.destroy();
+          finishErr(
+            new Error(`Outbound response content-length (${contentLen}) exceeded limit (${maxBytes}).`)
+          );
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        let total = 0;
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.byteLength;
+          if (total > maxBytes) {
+            res.destroy();
+            req.destroy();
+            finishErr(
+              new Error(`Outbound response stream exceeded maximum allowed size (${maxBytes} bytes).`)
+            );
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('error', (err) => finishErr(err));
+        res.on('end', () => {
+          if (settled) return;
+          settled = true;
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) respHeaders.append(k, item);
+            } else if (typeof v === 'string') {
+              respHeaders.set(k, v);
+            }
+          }
+          const payload = Buffer.concat(chunks);
+          // 204/304 responses cannot carry a body in standard Fetch Response constructor
+          const noBodyStatus = statusCode === 204 || statusCode === 205 || statusCode === 304;
+          resolve(
+            new Response(noBodyStatus ? null : payload, {
+              status: statusCode,
+              statusText: res.statusMessage || '',
+              headers: respHeaders,
+            })
+          );
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy();
+      finishErr(new Error(`Outbound request timed out after ${timeoutMs}ms.`));
+    });
+    req.on('error', (err) => finishErr(err));
+
+    if (init.signal) {
+      if (init.signal.aborted) {
+        req.destroy();
+        finishErr(new Error('Outbound request aborted.'));
+        return;
+      }
+      init.signal.addEventListener(
+        'abort',
+        () => {
+          req.destroy();
+          finishErr(new Error('Outbound request aborted.'));
+        },
+        { once: true }
+      );
+    }
+
+    if (bodyBuf) {
+      req.write(bodyBuf);
+    }
+    req.end();
+  });
 }

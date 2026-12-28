@@ -8,7 +8,7 @@ import {
   useState,
   type CSSProperties,
 } from 'react';
-import { ArrowUp, MessageCircle, ShoppingBag, X } from 'lucide-react';
+import { ArrowUp, MessageCircle, X } from 'lucide-react';
 import { isVariantUnlimitedStock, type Language, type ProductRecord } from './shared/commerce';
 import {
   loadStoredCartEntries,
@@ -27,8 +27,6 @@ import {
   type AppRoute,
 } from './shared/router';
 import {
-  formatCurrencyBdt,
-  formatNumber,
   localizeBrandName,
   localizeCtaText,
   localizeDigits,
@@ -40,8 +38,10 @@ import { AppLink } from './components/AppLink';
 import { Header } from './components/Header';
 import { StorefrontView } from './components/StorefrontView';
 import { CompareProvider } from './components/CompareContext';
+import { DeliveryLocationProvider } from './components/DeliveryLocationContext';
 import { WishlistProvider, useWishlist } from './components/WishlistContext';
 import { MobileBottomNav } from './components/MobileBottomNav';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 
 // E01 / E04: Route-level code splitting keeps storefront entry lean (<200 KB gzip)
 // and isolates heavy admin/seller/checkout/geo modules and admin assets.
@@ -108,9 +108,11 @@ const EMPTY_CMS: PublicCmsPayload = {
 
 export default function App() {
   return (
-    <WishlistProvider>
-      <AppShell />
-    </WishlistProvider>
+    <DeliveryLocationProvider>
+      <WishlistProvider>
+        <AppShell />
+      </WishlistProvider>
+    </DeliveryLocationProvider>
   );
 }
 
@@ -126,13 +128,14 @@ function AppShell() {
     document.documentElement.lang = lang;
   }, [lang]);
   const [wishlistOpen, setWishlistOpen] = useState(false);
+  const [categoryDrawerOpen, setCategoryDrawerOpen] = useState(false);
   const [route, setRoute] = useState<AppRoute>(() =>
     parseAppRoute(window.location.pathname, window.location.search)
   );
 
   const [allProducts, setAllProducts] = useState<ProductRecord[]>([]);
   const [categories, setCategories] = useState<
-    Array<{ slug: string; nameEn: string; nameBn: string; count: number; parentId?: string | null }>
+    Array<{ id?: string; slug: string; nameEn: string; nameBn: string; count: number; parentId?: string | null }>
   >([]);
   const [sellers, setSellers] = useState<
     import('./shared/vendorPerformance').PublicSellerSummary[]
@@ -207,42 +210,48 @@ function AppShell() {
       let mergedCatalog = allRes.items;
       const loadedIds = new Set(mergedCatalog.map((p) => p.id));
 
-      // D01: Hydrate stored cart SKUs beyond initial catalog page via POST /catalog/products/by-ids
-      if (!cartHydratedRef.current) {
-        const storedEntries = loadStoredCartEntries();
-        if (storedEntries.length > 0) {
-          const missingIds = Array.from(
-            new Set(
-              storedEntries
-                .map((e) => e.productId)
-                .filter((id) => Boolean(id) && !loadedIds.has(id))
-            )
-          );
-          if (missingIds.length > 0) {
-            try {
-              const extraRes = await api.getProductsByIds(missingIds);
-              if (extraRes.items.length > 0) {
-                mergedCatalog = [...mergedCatalog, ...extraRes.items];
-                extraRes.items.forEach((p) => loadedIds.add(p.id));
-              }
-            } catch {
-              // Fall back to loaded catalog if extra hydration temporarily fails
-            }
+      // D01/E02: Hydrate cart SKUs beyond initial catalog page on BOTH initial load and silent refreshes
+      const storedEntries = loadStoredCartEntries();
+      const missingIds = Array.from(
+        new Set(
+          storedEntries
+            .map((e) => e.productId)
+            .filter((id) => Boolean(id) && !loadedIds.has(id))
+        )
+      );
+      if (missingIds.length > 0) {
+        try {
+          const extraRes = await api.getProductsByIds(missingIds);
+          if (extraRes.items.length > 0) {
+            mergedCatalog = [...mergedCatalog, ...extraRes.items];
+            extraRes.items.forEach((p) => loadedIds.add(p.id));
           }
+        } catch {
+          // Keep existing product references if extra hydration temporarily fails
+        }
+      }
+
+      if (!cartHydratedRef.current) {
+        if (storedEntries.length > 0) {
           setCart(reconcileStoredCartWithCatalog(storedEntries, mergedCatalog));
         }
         cartHydratedRef.current = true;
       } else {
-        setCart((prev) =>
-          reconcileStoredCartWithCatalog(
+        setCart((prev) => {
+          const mergedMap = new Map(mergedCatalog.map((p) => [p.id, p]));
+          const preservedCatalog = [
+            ...mergedCatalog,
+            ...prev.map((l) => l.product).filter((p) => !mergedMap.has(p.id)),
+          ];
+          return reconcileStoredCartWithCatalog(
             prev.map((l) => ({
               productId: l.product.id,
               variantId: l.variantId,
               quantity: l.quantity,
             })),
-            mergedCatalog
-          )
-        );
+            preservedCatalog
+          );
+        });
       }
       setAllProducts(mergedCatalog);
       setCategories(catRes.categories);
@@ -572,6 +581,16 @@ function AppShell() {
     [cart]
   );
 
+  const hasActiveOffers = useMemo(() => {
+    const now = Date.now();
+    return cms.offers.some(
+      (o) =>
+        o.active &&
+        (!o.startsAt || new Date(o.startsAt).getTime() <= now) &&
+        (!o.endsAt || new Date(o.endsAt).getTime() > now)
+    );
+  }, [cms.offers]);
+
   if (route.kind === 'admin') {
     return (
       <Suspense fallback={<RouteLoadingFallback lang={lang} />}>
@@ -653,14 +672,15 @@ function AppShell() {
     <CompareProvider lang={lang} onAddToCart={(prod, varId) => addToCart(prod, varId, 1)}>
       <div
         style={studioStyleVars}
-        className="min-h-screen flex flex-col bg-[#FAF8F3] text-[#232930]"
+        className="min-h-screen flex flex-col bg-[#FAFAF8] text-[#18181B]"
       >
         <a
           href="#main-content"
-          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-md focus:bg-[#05211F] focus:text-white focus:text-xs focus:font-semibold"
+          className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-md focus:bg-[#14532D] focus:text-white focus:text-xs focus:font-semibold"
         >
           {lang === 'bn' ? 'মূল বিষয়বস্তুতে যান' : 'Skip to main content'}
         </a>
+        <OfflineIndicator lang={lang} />
         <Header
           route={route}
           onNavigate={navigate}
@@ -679,6 +699,9 @@ function AppShell() {
           publicStudio={publicStudio}
           allProducts={allProducts}
           categories={categories}
+          hasActiveOffers={hasActiveOffers}
+          categoryDrawerOpen={categoryDrawerOpen}
+          onCategoryDrawerOpenChange={setCategoryDrawerOpen}
         />
 
       <div id="main-content" className="flex-1">
@@ -887,20 +910,23 @@ function AppShell() {
                     value={newsletterEmail}
                     onChange={(e) => setNewsletterEmail(e.target.value)}
                     placeholder={lang === 'bn' ? 'আপনার ইমেইল লিখুন' : 'you@example.com'}
-                    className="flex-1 h-8 px-2.5 rounded-md border border-zinc-200 focus:border-zinc-900 text-xs text-zinc-900 placeholder:text-zinc-400 focus:outline-none"
+                    className="flex-1 h-8 px-2.5 rounded-lg border border-[#E5E4DF] focus:border-[#14532D] text-xs text-[#18181B] placeholder:text-[#71717A] focus:outline-none"
                   />
                   <button
                     type="submit"
                     disabled={newsletterBusy}
-                    className="h-8 px-3 rounded-md bg-zinc-900 hover:bg-zinc-800 text-white text-[11px] font-medium whitespace-nowrap cursor-pointer disabled:opacity-50"
+                    className="h-8 px-3 rounded-lg bg-[#14532D] hover:bg-[#0F3F22] text-white text-[11px] font-semibold whitespace-nowrap cursor-pointer disabled:opacity-50"
                   >
                     {newsletterBusy ? '...' : lang === 'bn' ? 'সাবস্ক্রাইব' : 'Subscribe'}
                   </button>
                 </div>
-                {newsletterMsg && <p className="text-[11px] text-emerald-700">{newsletterMsg}</p>}
+                {newsletterMsg && <p className="text-[11px] text-[#15803D]">{newsletterMsg}</p>}
                 {newsletterErr && <p className="text-[11px] text-red-600">{newsletterErr}</p>}
               </form>
             )}
+            <div className="pt-1">
+              <PWAInstallButton lang={lang} />
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -1054,8 +1080,8 @@ function AppShell() {
           </div>
         </div>
 
-        <div className="border-t border-[#ECEAE3] bg-[#FAF8F3]">
-          <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-[11px] text-[#646464]">
+        <div className="border-t border-[#E5E4DF] bg-[#FAFAF8]">
+          <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-4 flex flex-col sm:flex-row items-center justify-between gap-3 text-[11px] text-[#52525B]">
             <span>
               {(() => {
                 const rawCopy =
@@ -1072,18 +1098,18 @@ function AppShell() {
               })()}
             </span>
             <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[#646464] mr-1">
+              <span className="text-[10.5px] font-semibold uppercase tracking-wide text-[#52525B] mr-1">
                 {lang === 'bn' ? 'পেমেন্ট:' : 'Pay With:'}
               </span>
               {[
-                { label: lang === 'bn' ? 'ক্যাশ অন ডেলিভারি' : 'COD', cls: 'bg-[#05211F] text-white' },
+                { label: lang === 'bn' ? 'ক্যাশ অন ডেলিভারি' : 'COD', cls: 'bg-[#14532D] text-white' },
                 { label: 'bKash', cls: 'bg-[#E2136E] text-white' },
-                { label: 'Nagad', cls: 'bg-[#F2852A] text-white' },
-                { label: 'SSLCommerz', cls: 'bg-[#1F3C8C] text-white' },
+                { label: 'Nagad', cls: 'bg-[#B45309] text-white' },
+                { label: 'SSLCommerz', cls: 'bg-[#1E3A8A] text-white' },
               ].map((badge) => (
                 <span
                   key={badge.label}
-                  className={`px-2 py-0.5 rounded-[3px] text-[10px] font-bold tracking-wide ${badge.cls}`}
+                  className={`px-2 py-0.5 rounded text-[10px] font-bold tracking-wide ${badge.cls}`}
                 >
                   {badge.label}
                 </span>
@@ -1134,16 +1160,25 @@ function AppShell() {
         wishlistCount={wishlistCount}
         wishlistOpen={wishlistOpen}
         cartOpen={cartOpen}
+        categoriesOpen={categoryDrawerOpen}
         onNavigate={(next) => {
           setWishlistOpen(false);
+          setCategoryDrawerOpen(false);
           navigate(next);
+        }}
+        onOpenCategories={() => {
+          setWishlistOpen(false);
+          setCartOpen(false);
+          setCategoryDrawerOpen(true);
         }}
         onOpenWishlist={() => {
           setCartOpen(false);
+          setCategoryDrawerOpen(false);
           setWishlistOpen(true);
         }}
         onOpenCart={() => {
           setWishlistOpen(false);
+          setCategoryDrawerOpen(false);
           setCartOpen(true);
         }}
       />
@@ -1195,35 +1230,12 @@ function AppShell() {
         );
       })()}
 
-      {/* HelloSquare Floating Right-Edge Sticky Cart Tab (Desktop) */}
-      {route.kind !== 'checkout' && route.kind !== 'seller' && (
-        <button
-          type="button"
-          onClick={() => {
-            if (cart.length > 0) void api.trackTelemetry('checkout_start');
-            setCartOpen(true);
-          }}
-          aria-label={lang === 'bn' ? 'কার্ট খুলুন' : 'Open cart drawer'}
-          className="hidden md:flex fixed right-0 top-1/2 -translate-y-1/2 z-30 flex-col w-[76px] rounded-l-[6px] overflow-hidden shadow-[0_8px_24px_rgba(35,41,48,0.18)] border border-r-0 border-[#F2852A] cursor-pointer group"
-        >
-          <span className="bg-[#F2852A] group-hover:bg-[#D96F17] text-white py-2.5 px-2 flex flex-col items-center justify-center gap-1 transition-colors">
-            <ShoppingBag className="w-5 h-5" aria-hidden="true" />
-            <span className="text-[11px] font-bold whitespace-nowrap font-mono-tabular">
-              {formatNumber(totalBagCount, lang)} {lang === 'bn' ? 'আইটেম' : 'Items'}
-            </span>
-          </span>
-          <span className="bg-white text-[#F2852A] py-1.5 px-1.5 text-[11px] font-extrabold font-mono-tabular text-center truncate w-full">
-            {formatCurrencyBdt(cartSubtotalBdt, lang)}
-          </span>
-        </button>
-      )}
-
-      {/* Floating Bottom-Right WhatsApp & Back-to-Top Controls */}
+      {/* Floating Bottom-Right Support & Back-to-Top Controls (Desktop, Configured Numbers Only) */}
       {(() => {
         const rawWa = (
           publicStudio?.marketing?.whatsappBusinessNumber ||
           publicStudio?.studio?.footer?.supportPhone ||
-          '01970447979'
+          ''
         ).replace(/[^0-9]/g, '');
         const waDigits = rawWa.startsWith('0') ? `88${rawWa}` : rawWa;
         const greeting =
@@ -1239,7 +1251,7 @@ function AppShell() {
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label={lang === 'bn' ? 'হোয়াটসঅ্যাপে যোগাযোগ করুন' : 'Chat on WhatsApp'}
-                className="w-11 h-11 rounded-full bg-[#20A564] hover:bg-[#198C53] text-white inline-flex items-center justify-center shadow-md transition-colors"
+                className="w-10 h-10 rounded-full bg-[#15803D] hover:bg-[#14532D] text-white inline-flex items-center justify-center shadow-md transition-colors"
               >
                 <MessageCircle className="w-5 h-5" aria-hidden="true" />
               </a>
@@ -1248,7 +1260,7 @@ function AppShell() {
               type="button"
               onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
               aria-label={lang === 'bn' ? 'উপরে যান' : 'Back to top'}
-              className="w-9 h-9 rounded-full bg-[#05211F] hover:bg-[#F2852A] text-white inline-flex items-center justify-center shadow-md transition-colors cursor-pointer"
+              className="w-9 h-9 rounded-full bg-[#14532D] hover:bg-[#0F3F22] text-white inline-flex items-center justify-center shadow-md transition-colors cursor-pointer"
             >
               <ArrowUp className="w-4 h-4" aria-hidden="true" />
             </button>

@@ -15,7 +15,8 @@ import {
   OutboxNotificationProvider,
   PersistentJobQueueProvider,
 } from '../providers/defaults';
-import { createApiRouter } from './api';
+import { createApiRouter, resolveConfiguredEnvAdminPasscode } from './api';
+import { resolveAuditLogLevel } from '../security/logger';
 
 async function startIsolatedServer() {
   process.env.ALLOW_DEV_OTP_PREVIEW = '1';
@@ -512,5 +513,101 @@ test('Admin product create & update persist pageLayout=landing and sanitize land
     await cleanup();
   }
 });
+
+test('Audit log severity routing keeps dev auth failures at info while preserving production warn severity', () => {
+  assert.equal(resolveAuditLogLevel('SUCCESS', 'development'), 'info');
+  assert.equal(resolveAuditLogLevel('SUCCESS', 'production'), 'info');
+  assert.equal(resolveAuditLogLevel('FAILURE', 'development'), 'info');
+  assert.equal(resolveAuditLogLevel('DENIED', 'development'), 'info');
+  assert.equal(resolveAuditLogLevel('FAILURE', 'production'), 'warn');
+  assert.equal(resolveAuditLogLevel('DENIED', 'production'), 'warn');
+});
+
+test('resolveConfiguredEnvAdminPasscode ignores unset sentinel placeholders while preserving real secrets', () => {
+  assert.equal(resolveConfiguredEnvAdminPasscode(undefined), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode(''), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode('0'), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode('"0"'), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode('false'), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode('none'), null);
+  assert.equal(resolveConfiguredEnvAdminPasscode('placeholder'), null);
+  const valid = resolveConfiguredEnvAdminPasscode('"StrongAdminPass#2026"');
+  assert.ok(valid);
+  assert.equal(valid.unquoted, 'StrongAdminPass#2026');
+});
+
+test('Customer failed login returns generic 401 and OTP password reset restores access', async () => {
+  const { baseUrl, cleanup } = await startIsolatedServer();
+  try {
+    // 1. Unregistered customer login attempt returns generic 401 (anti-enumeration)
+    const badLogin = await fetch(`${baseUrl}/api/v1/auth/customer-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '01711223344',
+        password: 'WrongPassword2026',
+      }),
+    });
+    assert.equal(badLogin.status, 401);
+    const badBody = (await badLogin.json()) as { error?: string };
+    assert.equal(badBody.error, 'Invalid mobile number or password.');
+
+    // 2. Register fresh account cleanly, then complete PASSWORD_RESET OTP flow
+    const regRes = await fetch(`${baseUrl}/api/v1/auth/customer-register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '01711223344',
+        name: 'Arafat Rahman',
+        password: 'InitialPassword2026',
+      }),
+    });
+    assert.equal(regRes.status, 201);
+
+    const resetOtpRes = await fetch(`${baseUrl}/api/v1/auth/customer-otp/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: '01711223344', purpose: 'PASSWORD_RESET' }),
+    });
+    assert.equal(resetOtpRes.status, 200);
+    const { devOtpCode } = (await resetOtpRes.json()) as { devOtpCode?: string };
+    assert.ok(devOtpCode);
+
+    const resetRes = await fetch(`${baseUrl}/api/v1/auth/customer-password-reset`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '01711223344',
+        otpCode: devOtpCode,
+        newPassword: 'UpdatedPassword2026!',
+      }),
+    });
+    assert.equal(resetRes.status, 200);
+
+    // 3. Old password fails, new password succeeds
+    const oldPwLogin = await fetch(`${baseUrl}/api/v1/auth/customer-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '01711223344',
+        password: 'InitialPassword2026',
+      }),
+    });
+    assert.equal(oldPwLogin.status, 401);
+
+    const newPwLogin = await fetch(`${baseUrl}/api/v1/auth/customer-login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone: '01711223344',
+        password: 'UpdatedPassword2026!',
+      }),
+    });
+    assert.equal(newPwLogin.status, 200);
+  } finally {
+    await cleanup();
+  }
+});
+
 
 

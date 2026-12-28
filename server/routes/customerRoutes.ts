@@ -19,7 +19,8 @@ import { buildInvoiceForOrder } from '../../src/shared/invoiceManagement';
 import { resolveOrderPaidAmountBdt } from '../../src/shared/orderIdFormat';
 import { sanitizeBdAddressSelection } from '../../src/shared/customerAutofill';
 import { buildCheckoutAutofillProfile } from './customerAutofillHelper';
-import { generateOtpCode, generateSecureId, sha256Hex } from '../security/crypto';
+import { generateOtpCode, generateSecureId, hashOtpChallengeCode, sha256Hex } from '../security/crypto';
+import { asyncHandler } from './asyncHandler';
 import { emitStructuredAuditLog, securityLogger } from '../security/logger';
 import { authRateLimiter, otpRateLimiter, verifyTurnstileChallenge } from '../security/rateLimiters';
 import { safeOutboundFetch } from '../security/ssrf';
@@ -27,6 +28,10 @@ import { safeOutboundFetch } from '../security/ssrf';
 function normalizePhoneStrict(raw: unknown): { valid: boolean; normalized: string } {
   if (typeof raw !== 'string') return { valid: false, normalized: '' };
   return validateBdPhone(raw);
+}
+
+function maskPhoneForAudit(phone: string): string {
+  return phone.length >= 7 ? `${phone.slice(0, 3)}*****${phone.slice(-3)}` : phone;
 }
 
 export interface CustomerRouteDeps {
@@ -116,7 +121,7 @@ export function registerCustomerRoutes(
   // 5-min TTL, max 5 attempts) required before claiming an existing phone record
   // (fixes CRIT-02 account takeover).
   // ---------------------------------------------------------------------------
-  router.post('/auth/customer-otp/request', otpRateLimiter, async (req: Request, res: Response) => {
+  router.post('/auth/customer-otp/request', otpRateLimiter, asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body || {}) as { phone?: string; purpose?: string; turnstileToken?: string };
 
@@ -134,24 +139,28 @@ export function registerCustomerRoutes(
       return;
     }
 
-    const purpose = body.purpose === 'PASSWORD_RESET' ? 'PASSWORD_RESET' : 'CUSTOMER_CLAIM';
+    const purpose =
+      body.purpose === 'PASSWORD_RESET'
+        ? 'PASSWORD_RESET'
+        : body.purpose === 'CHECKOUT_RISK'
+          ? 'CHECKOUT_RISK'
+          : 'CUSTOMER_CLAIM';
+    const smsGatewayUrl = process.env.SMS_OTP_WEBHOOK_URL?.trim();
+    if (process.env.NODE_ENV === 'production' && !smsGatewayUrl) {
+      res.status(503).json({
+        error: 'SMS verification provider is not configured on the server.',
+        code: 'SMS_PROVIDER_UNCONFIGURED',
+      });
+      return;
+    }
+
     const otpCode = generateOtpCode();
     const challengeId = generateSecureId('otp', 8);
 
-    store.sql.createOtpChallenge({
-      id: challengeId,
-      phone: phoneCheck.normalized,
-      purpose,
-      codeHash: sha256Hex(otpCode),
-      ttlSeconds: 300,
-      maxAttempts: 5,
-    });
-
-    // Dispatch via configured SMS gateway webhook if available
-    const smsGatewayUrl = process.env.SMS_OTP_WEBHOOK_URL?.trim();
+    // Dispatch via configured SMS gateway webhook (C02: honest delivery — fail with 503 if provider rejects)
     if (smsGatewayUrl) {
       try {
-        await safeOutboundFetch(
+        const smsRes = await safeOutboundFetch(
           smsGatewayUrl,
           {
             method: 'POST',
@@ -167,15 +176,40 @@ export function registerCustomerRoutes(
               purpose,
             }),
           },
-          { timeoutMs: 6000 }
+          { timeoutMs: 6000, maxResponseBytes: 64 * 1024 }
         );
+        if (!smsRes.ok) {
+          securityLogger.warn(
+            { purpose, status: smsRes.status },
+            'SMS OTP gateway webhook rejected dispatch'
+          );
+          res.status(503).json({
+            error: 'SMS verification service failed to deliver the code. Please try again.',
+            code: 'SMS_DISPATCH_FAILED',
+          });
+          return;
+        }
       } catch (err) {
         securityLogger.warn(
           { purpose, err: err instanceof Error ? err.message : String(err) },
           'SMS OTP gateway webhook delivery failed'
         );
+        res.status(503).json({
+          error: 'SMS verification service is temporarily unavailable. Please try again.',
+          code: 'SMS_DISPATCH_FAILED',
+        });
+        return;
       }
     }
+
+    store.sql.createOtpChallenge({
+      id: challengeId,
+      phone: phoneCheck.normalized,
+      purpose,
+      codeHash: hashOtpChallengeCode(phoneCheck.normalized, purpose, otpCode),
+      ttlSeconds: 300,
+      maxAttempts: 5,
+    });
 
     emitStructuredAuditLog({
       actorName: phoneCheck.normalized,
@@ -196,14 +230,14 @@ export function registerCustomerRoutes(
       message: 'If this mobile number is eligible, a 6-digit verification code has been dispatched.',
       ...(exposeTestOtp ? { devOtpCode: otpCode } : {}),
     });
-  });
+  }));
 
   // ---------------------------------------------------------------------------
   // POST /api/v1/auth/customer-register
   // Registers a new customer OR claims an existing guest checkout customer
   // ONLY after verified out-of-band OTP proof of phone ownership (fixes CRIT-02).
   // ---------------------------------------------------------------------------
-  router.post('/auth/customer-register', authRateLimiter, async (req: Request, res: Response) => {
+  router.post('/auth/customer-register', authRateLimiter, asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body || {}) as {
       phone?: string;
@@ -260,9 +294,13 @@ export function registerCustomerRoutes(
       return;
     }
 
-    // CRIT-02: Claiming an existing phone record (guest checkout customer or prior orders)
-    // strictly requires a verified 6-digit OTP challenge!
-    if (existingCustomer || hasHistoricalGuestOrders) {
+    // CRIT-02 & C01: Claiming an existing phone record OR registering when REQUIRE_REGISTRATION_OTP=true
+    // (or in production by default unless explicitly disabled) strictly requires a verified 6-digit OTP!
+    const requireRegistrationOtp =
+      process.env.REQUIRE_REGISTRATION_OTP === 'true' ||
+      (process.env.NODE_ENV === 'production' && process.env.REQUIRE_REGISTRATION_OTP !== 'false');
+
+    if (existingCustomer || hasHistoricalGuestOrders || requireRegistrationOtp) {
       const otpCode = typeof body.otpCode === 'string' ? body.otpCode.trim() : '';
       if (!/^\d{6}$/.test(otpCode)) {
         res.status(403).json({
@@ -275,6 +313,7 @@ export function registerCustomerRoutes(
       const otpResult = store.sql.verifyAndConsumeOtp(
         phoneCheck.normalized,
         'CUSTOMER_CLAIM',
+        hashOtpChallengeCode(phoneCheck.normalized, 'CUSTOMER_CLAIM', otpCode),
         sha256Hex(otpCode)
       );
       if (!otpResult.ok) {
@@ -285,7 +324,7 @@ export function registerCustomerRoutes(
           resource: 'customer_auth',
           outcome: 'FAILURE',
           ip: req.ip,
-          summary: `Rejected unverified phone-claim attempt for ${phoneCheck.normalized}`,
+          summary: `Rejected unverified phone registration/claim attempt for ${phoneCheck.normalized}`,
         });
         res.status(403).json({
           error: otpResult.error || 'Invalid or expired verification code.',
@@ -377,14 +416,14 @@ export function registerCustomerRoutes(
     });
 
     res.status(201).json({ token, customer });
-  });
+  }));
 
   // ---------------------------------------------------------------------------
   // POST /api/v1/auth/customer-login
   // Authenticates a customer using Mobile Number + Password with async scrypt,
   // rate limiting, progressive lockout, and revocable token versioning.
   // ---------------------------------------------------------------------------
-  router.post('/auth/customer-login', authRateLimiter, async (req: Request, res: Response) => {
+  router.post('/auth/customer-login', authRateLimiter, asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body || {}) as { phone?: string; password?: string };
 
@@ -417,13 +456,13 @@ export function registerCustomerRoutes(
     if (!cred || !passwordValid) {
       store.sql.recordFailedAuthAttempt(lockKey, 5, 15);
       emitStructuredAuditLog({
-        actorName: phoneCheck.normalized,
+        actorName: maskPhoneForAudit(phoneCheck.normalized),
         actorRole: 'CUSTOMER',
         action: 'CUSTOMER_LOGIN',
         resource: 'customer_auth',
         outcome: 'FAILURE',
         ip: req.ip,
-        summary: `Failed customer login attempt for ${phoneCheck.normalized}`,
+        summary: `Failed customer login attempt for ${maskPhoneForAudit(phoneCheck.normalized)}`,
       });
       res.status(401).json({
         error: 'Invalid mobile number or password.',
@@ -478,13 +517,13 @@ export function registerCustomerRoutes(
         hasPassword: true,
       },
     });
-  });
+  }));
 
   // ---------------------------------------------------------------------------
   // POST /api/v1/auth/customer-password-reset (C02)
   // Completes OTP-verified self-service password reset and revokes old tokens.
   // ---------------------------------------------------------------------------
-  router.post('/auth/customer-password-reset', authRateLimiter, async (req: Request, res: Response) => {
+  router.post('/auth/customer-password-reset', authRateLimiter, asyncHandler(async (req: Request, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const body = (req.body || {}) as {
       phone?: string;
@@ -523,6 +562,7 @@ export function registerCustomerRoutes(
     const otpResult = store.sql.verifyAndConsumeOtp(
       phoneCheck.normalized,
       'PASSWORD_RESET',
+      hashOtpChallengeCode(phoneCheck.normalized, 'PASSWORD_RESET', otpCode),
       sha256Hex(otpCode)
     );
     if (!otpResult.ok) {
@@ -581,7 +621,7 @@ export function registerCustomerRoutes(
     });
 
     res.json({ ok: true, message: 'Password updated successfully. Please sign in with your new password.' });
-  });
+  }));
 
   // ---------------------------------------------------------------------------
   // GET /api/v1/customer/me
@@ -979,7 +1019,11 @@ export function registerCustomerRoutes(
         res.status(404).json({ error: 'Order not found in your account' });
         return;
       }
-      if (order.paymentStatus !== 'PAID') {
+      if (order.paymentStatus === 'REFUNDED') {
+        res.status(403).json({ error: 'Download revoked because this order was fully refunded' });
+        return;
+      }
+      if (order.paymentStatus !== 'PAID' && order.paymentStatus !== 'PARTIAL_PAID') {
         res.status(403).json({ error: 'Payment must be verified before downloading digital items' });
         return;
       }
@@ -987,7 +1031,20 @@ export function registerCustomerRoutes(
       const deliverable = (order.digitalDeliverables || []).find(
         (d) => d.itemId === itemId || d.variantId === itemId
       );
-      if (!deliverable || !deliverable.unlocked) {
+      if (!deliverable) {
+        res.status(404).json({ error: 'Digital file not found for this order' });
+        return;
+      }
+      const entitlement = store.sql.findDigitalEntitlement(
+        order.id,
+        deliverable.productId,
+        deliverable.variantId
+      );
+      if (entitlement?.status === 'REVOKED' || !deliverable.unlocked) {
+        res.status(403).json({ error: 'Download revoked because this digital item was refunded' });
+        return;
+      }
+      if (entitlement && entitlement.status !== 'ACTIVE') {
         res.status(403).json({ error: 'Digital file is not unlocked for this order' });
         return;
       }
@@ -1000,7 +1057,11 @@ export function registerCustomerRoutes(
           const safeFile = sanitizeDownloadFilename(binaryAsset.originalFilename);
           res.setHeader('Content-Type', binaryAsset.mimeType || 'application/octet-stream');
           res.setHeader('X-Content-Type-Options', 'nosniff');
-          res.setHeader('X-Asset-SHA256', binaryAsset.sha256);
+          res.setHeader('X-Asset-SHA256', entitlement?.assetSha256 || binaryAsset.sha256);
+          res.setHeader('X-Asset-Version', entitlement?.assetVersion || binaryAsset.version);
+          if (entitlement) {
+            res.setHeader('X-Entitlement-Id', entitlement.id);
+          }
           res.setHeader('Content-Disposition', `attachment; filename="${safeFile}"`);
           fs.createReadStream(assetPath).pipe(res);
           return;

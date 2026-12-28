@@ -36,14 +36,14 @@ const THEME_STYLES: Record<
   }
 > = {
   eid: {
-    surface: 'bg-gradient-to-br from-[#162738] via-[#1C2E3F] to-[#0F1C29] text-white',
-    border: 'border-[#2E465E]/80',
-    accentText: 'text-[#F5C19B]',
-    tabActive: 'bg-white text-[#162738] shadow-xs',
+    surface: 'bg-gradient-to-br from-[#14532D] via-[#104425] to-[#0B301A] text-white',
+    border: 'border-[#1E6A3C]/80',
+    accentText: 'text-[#FDE68A]',
+    tabActive: 'bg-white text-[#14532D] shadow-xs',
     timerCell: 'bg-white/10 border-white/15 text-white',
-    promoBtn: 'border-white/30 bg-white/10 hover:bg-white/18 text-white',
-    ctaBtn: 'bg-white hover:bg-[#F7F3EC] text-[#162738]',
-    motifStroke: '#F5C19B',
+    promoBtn: 'border-[#FDE68A]/35 bg-white/10 hover:bg-white/18 text-white',
+    ctaBtn: 'bg-white hover:bg-[#EDF5F0] text-[#14532D]',
+    motifStroke: '#FDE68A',
   },
   boishakh: {
     surface: 'bg-gradient-to-br from-[#611A16] via-[#4D1411] to-[#340C0A] text-white',
@@ -56,14 +56,14 @@ const THEME_STYLES: Record<
     motifStroke: '#FDE68A',
   },
   flash: {
-    surface: 'bg-gradient-to-br from-zinc-900 via-zinc-900 to-zinc-800 text-white',
-    border: 'border-zinc-700/80',
-    accentText: 'text-amber-300',
-    tabActive: 'bg-white text-zinc-900 shadow-xs',
+    surface: 'bg-gradient-to-br from-[#18181B] via-[#1C241E] to-[#14532D] text-white',
+    border: 'border-[#2D4735]/80',
+    accentText: 'text-[#FDE68A]',
+    tabActive: 'bg-white text-[#14532D] shadow-xs',
     timerCell: 'bg-white/10 border-white/15 text-white',
     promoBtn: 'border-white/30 bg-white/10 hover:bg-white/18 text-white',
-    ctaBtn: 'bg-white hover:bg-zinc-100 text-zinc-900',
-    motifStroke: '#FCD34D',
+    ctaBtn: 'bg-white hover:bg-[#EDF5F0] text-[#14532D]',
+    motifStroke: '#FDE68A',
   },
 };
 

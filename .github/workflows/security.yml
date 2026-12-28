@@ -70,6 +70,17 @@ jobs:
       - name: Run full auto-discovered test suite
         run: npm test
 
+      - name: Automated encrypted backup & restore drill verification
+        run: |
+          TMP_DRILL="$(mktemp -d)"
+          mkdir -p "$TMP_DRILL/src" "$TMP_DRILL/bkp" "$TMP_DRILL/dst"
+          npx tsx -e "import { LocalDiskStorageProvider } from './server/providers/defaults'; import { CommerceStore } from './server/db/store'; const s = new CommerceStore(new LocalDiskStorageProvider('$TMP_DRILL/src')); s.close();"
+          STORAGE_DIR="$TMP_DRILL/src" BACKUP_ENCRYPTION_KEY="ci-ephemeral-drill-key-2026" NODE_ENV=production bash scripts/backup-db.sh "$TMP_DRILL/bkp"
+          ARCHIVE="$(ls "$TMP_DRILL"/bkp/*.tar.gz.enc | head -n 1)"
+          STORAGE_DIR="$TMP_DRILL/dst" BACKUP_ENCRYPTION_KEY="ci-ephemeral-drill-key-2026" NODE_ENV=production bash scripts/restore-db.sh "$ARCHIVE" "$TMP_DRILL/dst"
+          npx tsx scripts/migrate-sqlite-to-postgres.ts --sqlite "$TMP_DRILL/dst/baharimart.sqlite" --dry-run
+          rm -rf "$TMP_DRILL"
+
       - name: Upload SBOM artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

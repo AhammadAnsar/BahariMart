@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: 'Manrope', 'Noto Serif Bengali', Georgia, serif;
-  --font-sans: 'DM Sans', 'Noto Serif Bengali', system-ui, -apple-system, sans-serif;
-  --font-mono: 'IBM Plex Mono', 'Noto Serif Bengali', ui-monospace, SFMono-Regular, monospace;
+  --font-display: 'Manrope', 'Noto Serif Bengali', 'Noto Sans Bengali', Georgia, serif;
+  --font-sans: 'Manrope', 'Noto Sans Bengali', system-ui, -apple-system, sans-serif;
+  --font-mono: 'IBM Plex Mono', 'Noto Sans Bengali', ui-monospace, SFMono-Regular, monospace;
 
   --color-background: var(--background);
   --color-foreground: var(--foreground);
@@ -27,74 +27,82 @@
 
 @layer base {
   :root {
-    --font-display: 'Manrope', 'Noto Serif Bengali', Georgia, serif;
-    --font-sans: 'DM Sans', 'Noto Serif Bengali', system-ui, -apple-system, sans-serif;
-    --font-mono: 'IBM Plex Mono', 'Noto Serif Bengali', ui-monospace, SFMono-Regular, monospace;
+    --font-display: 'Manrope', 'Noto Serif Bengali', 'Noto Sans Bengali', Georgia, serif;
+    --font-sans: 'Manrope', 'Noto Sans Bengali', system-ui, -apple-system, sans-serif;
+    --font-mono: 'IBM Plex Mono', 'Noto Sans Bengali', ui-monospace, SFMono-Regular, monospace;
 
-    /* HelloSquare Storefront & Admin Design System Tokens */
-    --hs-canvas: #FAF8F3;
-    --hs-surface: #FFFFFF;
-    --hs-surface-2: #F4F1EA;
-    --hs-border: #DFDDD6;
-    --hs-ink: #232930;
-    --hs-ink-muted: #646464;
-    --hs-accent: #F2852A;
-    --hs-accent-hover: #D96F17;
-    --hs-accent-soft: #FEF3E8;
-    --hs-brand: #0D5652;
-    --hs-dark-cta: #05211F;
-    --hs-nav-dark: #0A0A0A;
-    --hs-save: #32B97E;
-    --hs-whatsapp: #20A564;
-    --hs-call: #1F3C8C;
-
-    /* HelloSquare Admin Workspace Tokens */
-    --hs-admin-bg: #F1F3F8;
-    --hs-admin-surface: #FFFFFF;
-    --hs-admin-surface-2: #F5F6FA;
-    --hs-admin-border: #E3E6EE;
-    --hs-admin-ink: #02061D;
-    --hs-admin-ink-2: #444B5E;
-    --hs-admin-muted: #636B7D;
-    --hs-admin-brand: #2D49CE;
-    --hs-admin-brand-soft: #E7ECFE;
-    --hs-admin-navy: #1B2B85;
-    --hs-admin-good: #34BF87;
-    --hs-admin-bad: #E5484D;
-    --hs-admin-violet: #7C6CF0;
-
-    --background: #FAF8F3;
-    --foreground: #232930;
-    --card: #FFFFFF;
-    --card-foreground: #232930;
-    --primary: #F2852A;
-    --primary-foreground: #FFFFFF;
-    --secondary: #F4F1EA;
-    --secondary-foreground: #232930;
-    --muted: #F4F1EA;
-    --muted-foreground: #646464;
-    --accent: #FEF3E8;
-    --accent-foreground: #232930;
-    --destructive: #E5484D;
-    --destructive-foreground: #FFFFFF;
-    --border: #DFDDD6;
-    --input: #DFDDD6;
-    --ring: #F2852A;
-
-    --bm-canvas: #FAF8F3;
+    /* BahariMart Unified Design Tokens */
+    --bm-primary: #14532D;
+    --bm-primary-hover: #0F3F22;
+    --bm-primary-soft: #EDF5F0;
+    --bm-amber: #B45309;
+    --bm-amber-hover: #92400E;
+    --bm-amber-soft: #FEF6EC;
+    --bm-canvas: #FAFAF8;
     --bm-surface: #FFFFFF;
-    --bm-surface-alt: #F4F1EA;
-    --bm-ink: #232930;
-    --bm-ink-muted: #646464;
-    --bm-border: #DFDDD6;
-    --bm-accent: #F2852A;
-    --bm-accent-hover: #D96F17;
+    --bm-surface-alt: #F3F2EE;
+    --bm-ink: #18181B;
+    --bm-ink-muted: #52525B;
+    --bm-border: #E5E4DF;
+    --bm-accent: #14532D;
+    --bm-accent-hover: #0F3F22;
+
+    /* Mapped legacy compatibility tokens (unified to Forest Green + Warm Paper) */
+    --hs-canvas: #FAFAF8;
+    --hs-surface: #FFFFFF;
+    --hs-surface-2: #F3F2EE;
+    --hs-border: #E5E4DF;
+    --hs-ink: #18181B;
+    --hs-ink-muted: #52525B;
+    --hs-accent: #14532D;
+    --hs-accent-hover: #0F3F22;
+    --hs-accent-soft: #EDF5F0;
+    --hs-brand: #14532D;
+    --hs-dark-cta: #14532D;
+    --hs-nav-dark: #14532D;
+    --hs-save: #15803D;
+    --hs-whatsapp: #15803D;
+    --hs-call: #14532D;
+
+    /* Admin & Seller Workspace Tokens */
+    --hs-admin-bg: #F5F6F4;
+    --hs-admin-surface: #FFFFFF;
+    --hs-admin-surface-2: #F3F2EE;
+    --hs-admin-border: #E5E4DF;
+    --hs-admin-ink: #18181B;
+    --hs-admin-ink-2: #3F3F46;
+    --hs-admin-muted: #71717A;
+    --hs-admin-brand: #14532D;
+    --hs-admin-brand-soft: #EDF5F0;
+    --hs-admin-navy: #0F3F22;
+    --hs-admin-good: #15803D;
+    --hs-admin-bad: #DC2626;
+    --hs-admin-violet: #B45309;
+
+    /* Semantic Tailwind / Base Tokens */
+    --background: #FAFAF8;
+    --foreground: #18181B;
+    --card: #FFFFFF;
+    --card-foreground: #18181B;
+    --primary: #14532D;
+    --primary-foreground: #FFFFFF;
+    --secondary: #F3F2EE;
+    --secondary-foreground: #18181B;
+    --muted: #F3F2EE;
+    --muted-foreground: #52525B;
+    --accent: #FEF6EC;
+    --accent-foreground: #B45309;
+    --destructive: #DC2626;
+    --destructive-foreground: #FFFFFF;
+    --border: #E5E4DF;
+    --input: #E5E4DF;
+    --ring: #14532D;
   }
 
   html {
     font-family: var(--font-sans);
-    background-color: var(--hs-canvas);
-    color: var(--hs-ink);
+    background-color: var(--bm-canvas);
+    color: var(--bm-ink);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
@@ -111,7 +119,7 @@
 
   html[lang="bn"] .font-editorial {
     letter-spacing: 0;
-    line-height: 1.25;
+    line-height: 1.28;
   }
 
   .font-mono-tabular {

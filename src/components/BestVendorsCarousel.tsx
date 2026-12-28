@@ -359,7 +359,7 @@ export function BestVendorsCarousel({
                       </span>
                     )}
                   </div>
-                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#1C2E3F] shrink-0">
+                  <span className="inline-flex items-center gap-0.5 font-semibold text-[#14532D] shrink-0">
                     <span>{isBn ? 'স্টোর' : 'Visit'}</span>
                     <ArrowRight className="w-3 h-3" aria-hidden="true" />
                   </span>
@@ -442,7 +442,7 @@ export function BestVendorsCarousel({
                   )}
                 </div>
 
-                <h3 className="mt-4 font-editorial text-[17px] font-bold text-zinc-900 group-hover:text-[#1C2E3F] leading-snug line-clamp-1 transition-colors">
+                <h3 className="mt-4 font-editorial text-[17px] font-bold text-[#18181B] group-hover:text-[#14532D] leading-snug line-clamp-1 transition-colors">
                   {displayName}
                 </h3>
 

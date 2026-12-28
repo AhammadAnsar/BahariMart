@@ -9,6 +9,7 @@ import {
   isVariableProduct,
 } from '../shared/productCardModel';
 import { formatNumber, localizeSellerName } from '../shared/localeFormat';
+import { deriveProductCardHint } from '../shared/categorySchemas';
 import { ProductCard as UiProductCard } from '@/components/ui/product-card';
 import { ProductPlateVisual } from './ProductPlateVisual';
 import { useCompare } from './CompareContext';
@@ -80,12 +81,15 @@ export function ProductCard({
       ? 'added'
       : 'idle';
 
-  // Quiet single-line hint for variable products without inflating showcase card height
+  const activeVariant =
+    product.variants.find((v) => v.id === initialVariantId) || product.variants[0];
+
+  // Adaptive single-line metadata hint per category vertical (or variant count for multi-variant SKUs)
   const optionsHint = hasVariants
     ? lang === 'bn'
       ? `${formatNumber(product.variants.length, 'bn')}টি ভ্যারিয়েশন`
       : `${formatNumber(product.variants.length, 'en')} options`
-    : undefined;
+    : deriveProductCardHint(product, activeVariant, lang);
 
   return (
     <UiProductCard

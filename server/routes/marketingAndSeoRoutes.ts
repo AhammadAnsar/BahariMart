@@ -17,6 +17,8 @@ import { isSafeMediaUrl } from '../../src/shared/cms';
 import { TOPICS } from '../../src/shared/router';
 import { aiAssistRateLimiter, publicWriteRateLimiter } from '../security/rateLimiters';
 import { securityLogger } from '../security/logger';
+import { safeOutboundFetch } from '../security/ssrf';
+import { asyncHandler } from './asyncHandler';
 
 export interface MarketingSeoDeps {
   store: CommerceStore;
@@ -242,7 +244,7 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
     res.json({ deleted: true, id });
   });
 
-  router.post('/admin/newsletter/campaigns', requirePermission('marketing.manage'), (req, res) => {
+  router.post('/admin/newsletter/campaigns', requirePermission('marketing.manage'), asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const { subject, previewText, bodyText, sendNow } = (req.body || {}) as {
       subject?: string;
@@ -256,13 +258,50 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
     }
     const emailWebhookUrl = process.env.EMAIL_WEBHOOK_URL?.trim();
     const nowIso = new Date().toISOString();
+    const snap = store.snapshot();
+    const activeSubscribers = snap.newsletterSubscribers.filter((s) => s.status === 'SUBSCRIBED');
+    const activeCount = activeSubscribers.length;
+
+    let status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT' | 'FAILED' = !sendNow
+      ? 'DRAFT'
+      : emailWebhookUrl
+        ? 'SENT'
+        : 'QUEUED_PROVIDER_REQUIRED';
+    let lastError: string | undefined;
+
+    if (sendNow && emailWebhookUrl) {
+      try {
+        const dispatchRes = await safeOutboundFetch(
+          emailWebhookUrl,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(process.env.EMAIL_WEBHOOK_TOKEN
+                ? { Authorization: `Bearer ${process.env.EMAIL_WEBHOOK_TOKEN.trim()}` }
+                : {}),
+            },
+            body: JSON.stringify({
+              subject: subject.trim().slice(0, 140),
+              previewText: (previewText || '').trim().slice(0, 180),
+              bodyText: bodyText.trim().slice(0, 4000),
+              recipientCount: activeCount,
+              recipients: activeSubscribers.map((s) => ({ email: s.email, name: s.name })),
+            }),
+          },
+          { timeoutMs: 10000, maxResponseBytes: 256 * 1024 }
+        );
+        if (!dispatchRes.ok) {
+          status = 'FAILED';
+          lastError = `Email provider webhook returned HTTP ${dispatchRes.status}`;
+        }
+      } catch (err) {
+        status = 'FAILED';
+        lastError = err instanceof Error ? err.message : 'Email provider dispatch failed';
+      }
+    }
+
     const campaign = store.mutate((draft) => {
-      const activeCount = draft.newsletterSubscribers.filter((s) => s.status === 'SUBSCRIBED').length;
-      const status: 'DRAFT' | 'QUEUED_PROVIDER_REQUIRED' | 'SENT' = !sendNow
-        ? 'DRAFT'
-        : emailWebhookUrl
-          ? 'SENT'
-          : 'QUEUED_PROVIDER_REQUIRED';
       const rec = {
         id: `nl-${Date.now().toString(36)}`,
         subject: subject.trim().slice(0, 140),
@@ -271,12 +310,21 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
         status,
         recipientCount: activeCount,
         sentAt: status === 'SENT' ? nowIso : null,
+        ...(lastError ? { lastError } : {}),
         createdAt: nowIso,
       };
       draft.newsletterCampaigns.unshift(rec);
       return rec;
     });
+
     recordActivity(req, 'CREATE', 'newsletter', `Created newsletter campaign "${campaign.subject}" (${campaign.status})`, campaign.id);
+    if (campaign.status === 'FAILED') {
+      res.status(502).json({
+        error: lastError || 'Newsletter provider delivery failed.',
+        newsletterCampaign: campaign,
+      });
+      return;
+    }
     res.status(201).json({
       newsletterCampaign: campaign,
       ...(campaign.status === 'QUEUED_PROVIDER_REQUIRED'
@@ -286,7 +334,7 @@ export function registerMarketingAndSeoRoutes(router: Router, deps: MarketingSeo
           }
         : {}),
     });
-  });
+  }));
 
   // Public Google Merchant Feed XML (MED-10: never trust req.get('host'))
   router.get('/public/merchant-feed.xml', (_req: Request, res: Response) => {

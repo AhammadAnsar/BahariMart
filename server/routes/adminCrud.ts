@@ -22,6 +22,9 @@ import {
 } from '../../src/shared/productLanding';
 import { applySubOrderInventoryTransition } from '../../src/shared/inventoryLifecycle';
 import { assertOrderStatusTransition } from '../../src/shared/orderStateMachine';
+import { PimRepository } from '../db/pimRepository';
+import { sanitizeRichTextHtml } from '../../src/shared/pimEngine';
+import { generateSecureId } from '../security/crypto';
 import {
   cascadeDeleteCustomer,
   cascadeDeleteEvent,
@@ -439,6 +442,7 @@ export function registerAdminCrudRoutes(
     const { productId } = req.params;
     const body = req.body as {
       productType?: ProductType;
+      slug?: string;
       titleEn?: string;
       titleBn?: string;
       subtitleEn?: string;
@@ -478,10 +482,23 @@ export function registerAdminCrudRoutes(
     }
 
     try {
+      let changedSlug: { from: string; to: string; id: string } | null = null;
       const updated = store.mutate((draft) => {
         const product = draft.products.find((p) => p.id === productId);
         if (!product) throw new Error('Product not found');
 
+        const oldSlug = product.slug;
+        if (typeof body.slug === 'string' && body.slug.trim()) {
+          const nextSlug = normalizeSlug(body.slug);
+          if (!nextSlug) throw new Error('Invalid product slug');
+          if (draft.products.some((p) => p.id !== productId && p.slug === nextSlug)) {
+            throw new Error(`Product slug "${nextSlug}" already exists`);
+          }
+          product.slug = nextSlug;
+          if (oldSlug && oldSlug !== nextSlug) {
+            changedSlug = { from: oldSlug, to: nextSlug, id: product.id };
+          }
+        }
         if (typeof body.titleEn === 'string' && body.titleEn.trim().length >= 2) {
           product.titleEn = body.titleEn.trim();
         }
@@ -490,8 +507,16 @@ export function registerAdminCrudRoutes(
         }
         if (typeof body.subtitleEn === 'string') product.subtitleEn = body.subtitleEn.trim();
         if (typeof body.subtitleBn === 'string') product.subtitleBn = body.subtitleBn.trim();
-        if (typeof body.descriptionEn === 'string') product.descriptionEn = body.descriptionEn.trim();
-        if (typeof body.descriptionBn === 'string') product.descriptionBn = body.descriptionBn.trim();
+        if (typeof body.descriptionEn === 'string') {
+          product.descriptionEn = body.descriptionEn.includes('<')
+            ? sanitizeRichTextHtml(body.descriptionEn)
+            : body.descriptionEn.trim();
+        }
+        if (typeof body.descriptionBn === 'string') {
+          product.descriptionBn = body.descriptionBn.includes('<')
+            ? sanitizeRichTextHtml(body.descriptionBn)
+            : body.descriptionBn.trim();
+        }
         if (typeof body.originEn === 'string') product.originEn = body.originEn.trim();
         if (typeof body.originBn === 'string') product.originBn = body.originBn.trim();
         if (typeof body.categorySlug === 'string' && body.categorySlug.trim()) {
@@ -632,6 +657,18 @@ export function registerAdminCrudRoutes(
 
         return product;
       });
+      if (changedSlug) {
+        const pim = new PimRepository(store.sql);
+        const slugChange = changedSlug as { from: string; to: string; id: string };
+        pim.upsertCatalogRedirect({
+          id: generateSecureId('redir'),
+          entityType: 'PRODUCT',
+          entityId: slugChange.id,
+          sourcePath: `/product/${slugChange.from}`,
+          targetPath: `/product/${slugChange.to}`,
+          statusCode: 301,
+        });
+      }
       cache.invalidatePrefix('catalog:');
       res.json({ product: updated });
     } catch (err) {

@@ -201,25 +201,99 @@ async function requestJson<T>(
 
 export const api = {
   // Public Catalog
-  getProducts(params: {
-    q?: string;
-    category?: string;
-    sellerId?: string;
-    sort?: string;
-    inStock?: boolean;
-    page?: number;
-    limit?: number;
-  }) {
+  getProducts(
+    params: {
+      q?: string;
+      category?: string;
+      productType?: string;
+      brandId?: string;
+      brandSlug?: string;
+      sellerId?: string;
+      sellerSlug?: string;
+      authorSlug?: string;
+      publisherSlug?: string;
+      tagSlug?: string;
+      topicSlug?: string;
+      eventSlug?: string;
+      attributeIds?: string[];
+      attributeFilters?: Record<string, string[]>;
+      minPrice?: number;
+      maxPrice?: number;
+      minRating?: number;
+      minDiscountPct?: number;
+      sort?: string;
+      inStock?: boolean;
+      includeFacets?: boolean;
+      page?: number;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) {
     const qs = new URLSearchParams();
     if (params.q) qs.set('q', params.q);
     if (params.category && params.category !== 'all') qs.set('category', params.category);
+    if (params.productType && params.productType !== 'all') qs.set('productType', params.productType);
+    if (params.brandId && params.brandId !== 'all') qs.set('brandId', params.brandId);
+    if (params.brandSlug) qs.set('brandSlug', params.brandSlug);
     if (params.sellerId && params.sellerId !== 'all') qs.set('sellerId', params.sellerId);
+    if (params.sellerSlug) qs.set('sellerSlug', params.sellerSlug);
+    if (params.authorSlug) qs.set('authorSlug', params.authorSlug);
+    if (params.publisherSlug) qs.set('publisherSlug', params.publisherSlug);
+    if (params.tagSlug) qs.set('tagSlug', params.tagSlug);
+    if (params.topicSlug) qs.set('topicSlug', params.topicSlug);
+    if (params.eventSlug) qs.set('eventSlug', params.eventSlug);
+    if (params.attributeIds && params.attributeIds.length > 0) {
+      qs.set('attributeIds', params.attributeIds.join(','));
+    }
+    if (params.attributeFilters && Object.keys(params.attributeFilters).length > 0) {
+      qs.set('attrs', JSON.stringify(params.attributeFilters));
+    }
+    if (typeof params.minPrice === 'number' && params.minPrice > 0) {
+      qs.set('minPrice', String(params.minPrice));
+    }
+    if (typeof params.maxPrice === 'number' && params.maxPrice > 0) {
+      qs.set('maxPrice', String(params.maxPrice));
+    }
+    if (typeof params.minRating === 'number' && params.minRating > 0) {
+      qs.set('minRating', String(params.minRating));
+    }
+    if (typeof params.minDiscountPct === 'number' && params.minDiscountPct > 0) {
+      qs.set('minDiscountPct', String(params.minDiscountPct));
+    }
     if (params.sort) qs.set('sort', params.sort);
     if (params.inStock) qs.set('inStock', 'true');
+    if (params.includeFacets) qs.set('includeFacets', 'true');
     if (params.page && params.page > 1) qs.set('page', String(params.page));
     qs.set('limit', String(params.limit ?? 60));
-    return requestJson<{ items: ProductRecord[]; total: number; page: number; totalPages: number }>(
-      `/api/v1/catalog/products?${qs.toString()}`
+    return requestJson<import('../shared/catalogDiscovery').CatalogQueryResult>(
+      `/api/v1/catalog/products?${qs.toString()}`,
+      signal ? { signal } : {}
+    );
+  },
+
+  autocompleteCatalog(q: string, limit = 6, signal?: AbortSignal) {
+    const qs = new URLSearchParams();
+    qs.set('q', q);
+    qs.set('limit', String(limit));
+    return requestJson<import('../shared/catalogDiscovery').CatalogAutocompletePayload>(
+      `/api/v1/catalog/autocomplete?${qs.toString()}`,
+      signal ? { signal } : {}
+    );
+  },
+
+  getDeliveryEstimate(
+    division: string,
+    subtotalBdt = 0,
+    digitalOnly = false,
+    signal?: AbortSignal
+  ) {
+    const qs = new URLSearchParams();
+    qs.set('division', division);
+    if (subtotalBdt > 0) qs.set('subtotalBdt', String(subtotalBdt));
+    if (digitalOnly) qs.set('digitalOnly', 'true');
+    return requestJson<import('../shared/catalogDiscovery').DeliveryEstimateResult>(
+      `/api/v1/catalog/delivery-estimate?${qs.toString()}`,
+      signal ? { signal } : {}
     );
   },
 
@@ -248,6 +322,7 @@ export const api = {
   getCategories() {
     return requestJson<{
       categories: Array<{
+        id?: string;
         slug: string;
         nameEn: string;
         nameBn: string;
@@ -1876,7 +1951,7 @@ export const api = {
   },
 
   // Customer Authentication & Self-Service Dashboard
-  requestCustomerOtp(phone: string) {
+  requestCustomerOtp(phone: string, purpose?: 'CUSTOMER_CLAIM' | 'PASSWORD_RESET' | 'CHECKOUT_RISK') {
     return requestJson<{
       ok: boolean;
       message: string;
@@ -1884,7 +1959,7 @@ export const api = {
       devOtpCode?: string;
     }>('/api/v1/auth/customer-otp/request', {
       method: 'POST',
-      body: JSON.stringify({ phone }),
+      body: JSON.stringify({ phone, ...(purpose ? { purpose } : {}) }),
     });
   },
 
@@ -1919,6 +1994,13 @@ export const api = {
     return requestJson<{ token: string; customer: CustomerRecord }>(
       '/api/v1/auth/customer-login',
       { method: 'POST', body: JSON.stringify({ phone, password }) }
+    );
+  },
+
+  customerPasswordReset(payload: { phone: string; otpCode: string; newPassword: string }) {
+    return requestJson<{ ok: boolean; message: string }>(
+      '/api/v1/auth/customer-password-reset',
+      { method: 'POST', body: JSON.stringify(payload) }
     );
   },
 
@@ -2122,6 +2204,270 @@ export const api = {
       { method: 'DELETE' },
       adminBearerToken
     );
+  },
+
+  // Unified PIM, Merchandising, Feeds & Comparison
+  getProductPim(slug: string, signal?: AbortSignal) {
+    return requestJson<{
+      productId: string;
+      slug: string;
+      specGroups: Array<{
+        groupId: string;
+        groupNameEn: string;
+        groupNameBn: string;
+        rows: Array<{
+          attributeId: string;
+          code: string;
+          nameEn: string;
+          nameBn: string;
+          valueEn: string;
+          valueBn: string;
+          unit: string | null;
+          isVariantLevel: boolean;
+        }>;
+      }>;
+      sellerOffers: Array<{
+        id: string;
+        productId: string;
+        variantId: string | null;
+        sellerId: string;
+        sellerName: string;
+        sellerNameBn: string;
+        sellerVerified: boolean;
+        priceBdt: number;
+        compareAtBdt: number | null;
+        availableStock: number;
+        warrantyEn: string | null;
+        warrantyBn: string | null;
+        handlingDays: number;
+        condition: string;
+      }>;
+      bundle: {
+        id: string;
+        slug: string;
+        nameEn: string;
+        nameBn: string;
+        bundleType: string;
+        virtualStock: number;
+        available: boolean;
+        bundlePriceBdt: number;
+        componentSumBdt: number;
+        savingsBdt: number;
+        savingsPct: number;
+        components: Array<{
+          componentProductId: string;
+          componentVariantId: string | null;
+          quantity: number;
+          titleEn: string;
+          titleBn: string;
+          slug: string;
+        }>;
+      } | null;
+      relationships: Array<{
+        relationType: string;
+        product: ProductRecord;
+      }>;
+    }>(`/api/v1/catalog/products/${encodeURIComponent(slug)}/pim`, signal ? { signal } : {});
+  },
+
+  compareCatalogProducts(productIds: string[], signal?: AbortSignal) {
+    const qs = new URLSearchParams();
+    qs.set('ids', productIds.join(','));
+    return requestJson<import('../shared/pimEngine').ProductComparisonMatrix>(
+      `/api/v1/catalog/compare?${qs.toString()}`,
+      signal ? { signal } : {}
+    );
+  },
+
+  getAdminPimOverview() {
+    return requestJson<{
+      attributeGroups: import('../shared/pimEngine').AttributeGroupRecord[];
+      attributeDefinitions: import('../shared/pimEngine').AttributeDefinitionRecord[];
+      attributeValues: import('../shared/pimEngine').AttributeValueRecord[];
+      categoryAttributes: import('../shared/pimEngine').CategoryAttributeMappingRecord[];
+      categoryChannelMappings: import('../shared/pimEngine').CategoryChannelMappingRecord[];
+      manufacturers: import('../shared/pimEngine').ManufacturerRecord[];
+      sellerOffers: import('../shared/pimEngine').SellerOfferRecord[];
+      inventoryBatches: import('../shared/pimEngine').InventoryBatchRecord[];
+      productRelationships: import('../shared/pimEngine').ProductRelationshipRecord[];
+      bundles: import('../shared/merchandisingEngine').ProductBundleRecord[];
+      promotions: import('../shared/merchandisingEngine').PromotionRuleRecord[];
+      collections: import('../shared/merchandisingEngine').CollectionRecord[];
+      seoMetadata: import('../shared/pimEngine').SeoMetadataRecord[];
+      catalogRedirects: import('../shared/pimEngine').CatalogRedirectRecord[];
+    }>('/api/v1/admin/pim/overview', {}, adminBearerToken);
+  },
+
+  upsertPimAttributeGroup(payload: Record<string, unknown>) {
+    return requestJson<{ group: import('../shared/pimEngine').AttributeGroupRecord }>(
+      '/api/v1/admin/pim/attribute-groups',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  upsertPimAttributeDefinition(payload: Record<string, unknown>) {
+    return requestJson<{ attribute: import('../shared/pimEngine').AttributeDefinitionRecord }>(
+      '/api/v1/admin/pim/attributes',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deletePimAttributeDefinition(id: string) {
+    return requestJson<{ deleted: boolean }>(
+      `/api/v1/admin/pim/attributes/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  upsertPimAttributeValue(attributeId: string, payload: Record<string, unknown>) {
+    return requestJson<{ value: import('../shared/pimEngine').AttributeValueRecord }>(
+      `/api/v1/admin/pim/attributes/${encodeURIComponent(attributeId)}/values`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  upsertPimCategoryAttribute(categoryId: string, payload: Record<string, unknown>) {
+    return requestJson<{ mapping: import('../shared/pimEngine').CategoryAttributeMappingRecord }>(
+      `/api/v1/admin/pim/categories/${encodeURIComponent(categoryId)}/attributes`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  getPimProductReadiness(productId: string) {
+    return requestJson<{
+      readiness: import('../shared/pimEngine').ProductReadinessReport;
+      attributeValues: import('../shared/pimEngine').ProductAttributeValueRecord[];
+    }>(`/api/v1/admin/pim/products/${encodeURIComponent(productId)}/readiness`, {}, adminBearerToken);
+  },
+
+  setPimProductAttributes(productId: string, values: Array<Record<string, unknown>>) {
+    return requestJson<{
+      attributeValues: import('../shared/pimEngine').ProductAttributeValueRecord[];
+    }>(
+      `/api/v1/admin/pim/products/${encodeURIComponent(productId)}/attributes`,
+      { method: 'PUT', body: JSON.stringify({ values }) },
+      adminBearerToken
+    );
+  },
+
+  generatePimProductVariants(productId: string, payload: Record<string, unknown>) {
+    return requestJson<{
+      variants: ProductRecord['variants'];
+      createdCount: number;
+    }>(
+      `/api/v1/admin/pim/products/${encodeURIComponent(productId)}/generate-variants`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  upsertPimSellerOffer(payload: Record<string, unknown>) {
+    return requestJson<{ offer: import('../shared/pimEngine').SellerOfferRecord }>(
+      '/api/v1/admin/pim/seller-offers',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deletePimSellerOffer(id: string) {
+    return requestJson<{ deleted: boolean }>(
+      `/api/v1/admin/pim/seller-offers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  upsertPimPromotionRule(payload: Record<string, unknown>) {
+    return requestJson<{ promotion: import('../shared/merchandisingEngine').PromotionRuleRecord }>(
+      '/api/v1/admin/pim/promotions',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deletePimPromotionRule(id: string) {
+    return requestJson<{ deleted: boolean }>(
+      `/api/v1/admin/pim/promotions/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  simulatePimPromotions(payload: Record<string, unknown>) {
+    return requestJson<import('../shared/merchandisingEngine').CartPromotionsSummary>(
+      '/api/v1/admin/pim/promotions/simulate',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  upsertPimBundle(payload: Record<string, unknown>) {
+    return requestJson<{
+      bundle: import('../shared/merchandisingEngine').ProductBundleRecord;
+      availability: import('../shared/merchandisingEngine').BundleAvailabilityAndPrice;
+    }>(
+      '/api/v1/admin/pim/bundles',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deletePimBundle(id: string) {
+    return requestJson<{ deleted: boolean }>(
+      `/api/v1/admin/pim/bundles/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  upsertPimCollection(payload: Record<string, unknown>) {
+    return requestJson<{ collection: import('../shared/merchandisingEngine').CollectionRecord }>(
+      '/api/v1/admin/pim/collections',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deletePimCollection(id: string) {
+    return requestJson<{ deleted: boolean }>(
+      `/api/v1/admin/pim/collections/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  async validatePimFeed(channel: 'GOOGLE_MERCHANT' | 'OPENAI_SHOPPING' | 'META_COMMERCE') {
+    const res = await requestJson<{ report: import('../shared/merchantFeeds').FeedValidationReport }>(
+      `/api/v1/admin/pim/feeds/${encodeURIComponent(channel)}/validate`,
+      {},
+      adminBearerToken
+    );
+    return res.report;
+  },
+
+  upsertPimSeoMetadata(payload: Record<string, unknown>) {
+    return requestJson<{ seoMetadata: import('../shared/pimEngine').SeoMetadataRecord }>(
+      '/api/v1/admin/pim/seo-metadata',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  upsertPimRedirect(payload: Record<string, unknown>) {
+    return requestJson<{ redirect: import('../shared/pimEngine').CatalogRedirectRecord }>(
+      '/api/v1/admin/pim/redirects',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  getAgentCommerceManifest() {
+    return requestJson<Record<string, unknown>>('/api/v1/agent-commerce/manifest.json');
   },
 };
 

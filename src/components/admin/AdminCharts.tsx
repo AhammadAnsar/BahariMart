@@ -1,11 +1,16 @@
 import { useId, useState } from 'react';
-import { Minus, Plus } from 'lucide-react';
+import { Minus, Plus, RotateCcw } from 'lucide-react';
 import type {
   BangladeshMapDivision,
   ChartGranularity,
   DivisionRevenueRow,
   TimeSeriesBucket,
 } from '../../shared/adminAnalytics';
+import {
+  BANGLADESH_DIVISION_PATHS,
+  BANGLADESH_MAP_VIEWBOX,
+  DHAKA_CAPITAL_MARKER,
+} from './bangladeshDivisionPaths';
 
 function formatCompactBdt(val: number): string {
   if (val >= 1_000_000) {
@@ -314,72 +319,18 @@ export function RevenueOrdersChart({
 }
 
 /**
- * 8-Division Choropleth Map of Bangladesh.
- * Divisions with 0 live orders render in clean neutral slate (#E2E8F0);
- * active divisions shade proportionally in cobalt blue based on real order revenue.
+ * Geographically accurate 8-Division Choropleth Map of Bangladesh.
+ * Baseline divisions render in crisp cartographic slate-blue (#829AB1) with white borders
+ * and the Dhaka capital marker (#EC1E79); active divisions deepen smoothly in proportion
+ * to real regional order revenue.
  */
-const BD_DIVISION_SHAPES: Array<{
-  division: BangladeshMapDivision;
-  path: string;
-  labelX: number;
-  labelY: number;
-}> = [
-  {
-    division: 'Rangpur',
-    path: 'M 66 20 L 92 14 L 122 24 L 136 44 L 126 68 L 96 74 L 74 62 L 60 40 Z',
-    labelX: 98,
-    labelY: 46,
-  },
-  {
-    division: 'Rajshahi',
-    path: 'M 42 74 L 74 62 L 96 74 L 116 96 L 106 124 L 74 130 L 44 114 L 34 94 Z',
-    labelX: 76,
-    labelY: 98,
-  },
-  {
-    division: 'Mymensingh',
-    path: 'M 96 74 L 126 68 L 164 70 L 176 94 L 154 110 L 122 108 L 116 96 Z',
-    labelX: 138,
-    labelY: 90,
-  },
-  {
-    division: 'Sylhet',
-    path: 'M 164 70 L 214 70 L 240 86 L 232 116 L 200 128 L 174 118 L 176 94 Z',
-    labelX: 204,
-    labelY: 98,
-  },
-  {
-    division: 'Dhaka',
-    path: 'M 116 96 L 122 108 L 154 110 L 174 118 L 180 148 L 156 170 L 118 164 L 106 124 Z',
-    labelX: 145,
-    labelY: 138,
-  },
-  {
-    division: 'Khulna',
-    path: 'M 74 130 L 106 124 L 118 164 L 112 204 L 92 222 L 66 210 L 58 176 L 62 148 Z',
-    labelX: 88,
-    labelY: 175,
-  },
-  {
-    division: 'Barishal',
-    path: 'M 118 164 L 156 170 L 166 196 L 150 226 L 118 224 L 112 204 Z',
-    labelX: 138,
-    labelY: 198,
-  },
-  {
-    division: 'Chattogram',
-    path: 'M 174 118 L 200 128 L 210 162 L 234 196 L 246 244 L 228 272 L 212 260 L 200 220 L 176 196 L 166 196 L 156 170 L 180 148 Z',
-    labelX: 204,
-    labelY: 192,
-  },
-];
-
-function getDivisionFill(intensity: number, isActive: boolean): { fill: string; textFill: string } {
-  if (isActive) return { fill: '#1D4ED8', textFill: '#FFFFFF' };
-  if (intensity <= 0) return { fill: '#E2E8F0', textFill: '#475569' };
-  if (intensity >= 0.8) return { fill: '#2563EB', textFill: '#FFFFFF' };
-  if (intensity >= 0.45) return { fill: '#60A5FA', textFill: '#FFFFFF' };
-  return { fill: '#93C5FD', textFill: '#0F172A' };
+function getDivisionFill(intensity: number, isActive: boolean, isDimmed: boolean): string {
+  if (isActive) return '#1E40AF';
+  if (isDimmed) return '#CBD5E1';
+  if (intensity <= 0) return '#829AB1';
+  if (intensity >= 0.8) return '#2563EB';
+  if (intensity >= 0.45) return '#3B82F6';
+  return '#5B84B1';
 }
 
 export function BangladeshRevenueMap({
@@ -401,58 +352,78 @@ export function BangladeshRevenueMap({
   const activeStats = activeDiv ? lookup.get(activeDiv) ?? null : null;
 
   return (
-    <div className="relative h-[228px] w-full overflow-hidden rounded-md bg-[#FAFBFD] border border-[#EEF2F7]">
+    <div className="relative h-[304px] w-full overflow-hidden rounded-md bg-white border border-[#EEF2F7]">
       <div className="absolute left-2.5 top-2.5 z-10 flex flex-col gap-1">
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.min(1.75, Number((z + 0.25).toFixed(2))))}
+          onClick={() => setZoom((z) => Math.min(1.8, Number((z + 0.2).toFixed(2))))}
           aria-label="Zoom in Bangladesh map"
-          className="h-6 w-6 rounded bg-[#334155] hover:bg-[#0F172A] text-white flex items-center justify-center transition-colors cursor-pointer"
+          className="h-7 w-7 rounded border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-[#334155] flex items-center justify-center transition-colors cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
         <button
           type="button"
-          onClick={() => setZoom((z) => Math.max(1, Number((z - 0.25).toFixed(2))))}
+          onClick={() => setZoom((z) => Math.max(1, Number((z - 0.2).toFixed(2))))}
           aria-label="Zoom out Bangladesh map"
-          className="h-6 w-6 rounded bg-[#334155] hover:bg-[#0F172A] text-white flex items-center justify-center transition-colors cursor-pointer"
+          className="h-7 w-7 rounded border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-[#334155] flex items-center justify-center transition-colors cursor-pointer"
         >
           <Minus className="w-3.5 h-3.5" aria-hidden="true" />
         </button>
+        {zoom > 1 && (
+          <button
+            type="button"
+            onClick={() => setZoom(1)}
+            aria-label="Reset map zoom"
+            className="h-7 w-7 rounded border border-[#E2E8F0] bg-white hover:bg-[#F8FAFC] text-[#334155] flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        )}
       </div>
 
       {activeStats && (
-        <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 rounded-md bg-[#0F172A]/95 px-2.5 py-1.5 text-[11px] text-white shadow-sm">
-          <p className="font-semibold">{activeStats.division} Division</p>
-          <p className="font-mono-tabular text-[#93C5FD]">
-            {activeStats.orders.toLocaleString('en-US')} order{activeStats.orders === 1 ? '' : 's'} · ৳
-            {activeStats.earningsBdt.toLocaleString('en-US')}
+        <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 rounded-md bg-[#0F172A]/95 px-3 py-2 text-[11.5px] text-white shadow-sm">
+          <p className="font-semibold tracking-tight">{activeStats.division} Division</p>
+          <p className="font-mono-tabular text-[#BFDBFE] mt-0.5">
+            {activeStats.orders.toLocaleString('en-US')} order{activeStats.orders === 1 ? '' : 's'} ·{' '}
+            {activeStats.sharePct}% · ৳{activeStats.earningsBdt.toLocaleString('en-US')}
           </p>
         </div>
       )}
 
-      <div className="h-full w-full flex items-center justify-center">
+      <div className="h-full w-full flex items-center justify-center p-2">
         <svg
-          viewBox="0 0 280 286"
-          className="h-[212px] w-auto transition-transform duration-200 ease-out"
+          viewBox={BANGLADESH_MAP_VIEWBOX}
+          className="h-full max-h-[286px] w-auto transition-transform duration-200 ease-out"
           style={{ transform: `scale(${zoom})` }}
           role="img"
           aria-label="Bangladesh 8-Division Live Sales Map"
         >
-          {BD_DIVISION_SHAPES.map((shape) => {
+          {BANGLADESH_DIVISION_PATHS.map((shape) => {
             const stats = lookup.get(shape.division);
             const isSelected = selectedDivision === shape.division;
             const isHovered = hoveredDiv === shape.division;
-            const { fill, textFill } = getDivisionFill(stats?.intensity ?? 0, isSelected || isHovered);
+            const isDimmed = Boolean(selectedDivision && !isSelected && !isHovered);
+            const fill = getDivisionFill(stats?.intensity ?? 0, isSelected || isHovered, isDimmed);
             return (
-              <g
+              <path
                 key={shape.division}
+                d={shape.path}
+                fill={fill}
+                fillRule="evenodd"
+                stroke="#FFFFFF"
+                strokeWidth={0.9}
+                strokeLinejoin="round"
+                vectorEffect="non-scaling-stroke"
                 role="button"
                 tabIndex={0}
                 aria-label={`${shape.division} Division: ${stats?.orders ?? 0} orders, ৳${(stats?.earningsBdt ?? 0).toLocaleString('en-US')}`}
-                className="cursor-pointer outline-none"
+                className="cursor-pointer outline-none transition-colors duration-150 focus-visible:stroke-[#0F172A]"
                 onMouseEnter={() => setHoveredDiv(shape.division)}
                 onMouseLeave={() => setHoveredDiv(null)}
+                onFocus={() => setHoveredDiv(shape.division)}
+                onBlur={() => setHoveredDiv(null)}
                 onClick={() => onSelectDivision(isSelected ? null : shape.division)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -460,30 +431,37 @@ export function BangladeshRevenueMap({
                     onSelectDivision(isSelected ? null : shape.division);
                   }
                 }}
-              >
-                <path
-                  d={shape.path}
-                  fill={fill}
-                  stroke="#FFFFFF"
-                  strokeWidth={1.6}
-                  strokeLinejoin="round"
-                  className="transition-colors duration-150"
-                />
-                <text
-                  x={shape.labelX}
-                  y={shape.labelY}
-                  textAnchor="middle"
-                  fontSize={7.5}
-                  fontWeight={600}
-                  fill={textFill}
-                  className="pointer-events-none select-none"
-                >
-                  {shape.division.slice(0, 3).toUpperCase()}
-                </text>
-              </g>
+              />
             );
           })}
+
+          {/* Dhaka Capital City Marker matching reference cartography */}
+          <rect
+            x={DHAKA_CAPITAL_MARKER.x}
+            y={DHAKA_CAPITAL_MARKER.y}
+            width={DHAKA_CAPITAL_MARKER.width}
+            height={DHAKA_CAPITAL_MARKER.height}
+            fill="#EC1E79"
+            stroke="#FFFFFF"
+            strokeWidth={2.5}
+            className="pointer-events-none"
+          />
         </svg>
+      </div>
+
+      {/* Quiet bottom-left cartographic scale & capital key */}
+      <div className="pointer-events-none absolute bottom-2 left-2.5 z-10 flex items-center gap-3 text-[10.5px] text-[#64748B]">
+        <span className="inline-flex items-center gap-1.5">
+          <span className="inline-block h-2.5 w-2.5 bg-[#EC1E79] border border-white shadow-xs" />
+          Dhaka
+        </span>
+        <span className="inline-flex items-center gap-1">
+          <span className="inline-block h-2 w-2.5 rounded-[1px] bg-[#829AB1]" />
+          <span className="inline-block h-2 w-2.5 rounded-[1px] bg-[#5B84B1]" />
+          <span className="inline-block h-2 w-2.5 rounded-[1px] bg-[#3B82F6]" />
+          <span className="inline-block h-2 w-2.5 rounded-[1px] bg-[#2563EB]" />
+          <span className="ml-0.5">Sales</span>
+        </span>
       </div>
     </div>
   );

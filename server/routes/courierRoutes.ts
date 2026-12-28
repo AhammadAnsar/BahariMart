@@ -31,6 +31,7 @@ import type { CommerceStore } from '../db/store';
 import type { LocalDiskStorageProvider } from '../providers/defaults';
 import { decryptSecret, encryptSecret, sha256Hex } from '../security/crypto';
 import { safeOutboundFetch } from '../security/ssrf';
+import { recordCodCollectedAtDelivery } from '../services/codRemittanceService';
 
 export interface CourierRouteDeps {
   store: CommerceStore;
@@ -273,7 +274,9 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
 
       if (dispatch) {
         dispatch.status = rawStatus;
-        if (mappedSubOrderStatus === 'DELIVERED') {
+        // B04/B06: Do NOT mark COD dispatches 'cleared' on courier delivery; COD remains 'pending'
+        // until finance reconciles the courier bank remittance statement!
+        if (mappedSubOrderStatus === 'DELIVERED' && dispatch.codAmountBdt <= 0) {
           dispatch.settlementStatus = 'cleared';
         }
         dispatch.updatedAt = nowIso;
@@ -371,6 +374,18 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
                 `jrn-cod-${matchedSub.id}-${Date.now().toString(36)}`,
                 postings
               );
+
+              // B04/B06: Record courier-held COD remittance as COLLECTED (awaiting bank settlement reconciliation)
+              recordCodCollectedAtDelivery(store, {
+                orderId: order.id,
+                subOrderId: matchedSub.id,
+                sellerId: matchedSub.sellerId,
+                courierSlug: courier.slug,
+                consignmentRef: refCode,
+                amountDueBdt: subMerchandiseNet,
+                amountCollectedBdt: deltaBdt,
+                nowIso,
+              });
             }
 
             if (order.paymentStatus === 'PAID') {
@@ -379,7 +394,7 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
               );
               if (pendingCodTx) {
                 pendingCodTx.status = 'CLEARED';
-                pendingCodTx.note = `COD fully collected & reconciled via ${courier.name} webhook (${rawStatus})`;
+                pendingCodTx.note = `COD collected by ${courier.name} webhook (${rawStatus}); awaiting courier bank remittance reconciliation`;
               } else {
                 draft.transactions.unshift({
                   id: `tx-cod-${Date.now().toString(36)}`,
@@ -393,7 +408,7 @@ export function createCourierWebhookHandler(store: CommerceStore, fixedSlug?: st
                   netAmountBdt: deltaBdt || order.totalPayableBdt,
                   status: 'CLEARED',
                   reference: consignmentId || trackingCode || matchedSub.subOrderNumber,
-                  note: `COD reconciled via ${courier.name} webhook (${rawStatus})`,
+                  note: `COD collected via ${courier.name} webhook (${rawStatus}); awaiting courier bank remittance reconciliation`,
                   createdAt: nowIso,
                 });
               }

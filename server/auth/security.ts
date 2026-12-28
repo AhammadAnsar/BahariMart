@@ -123,6 +123,17 @@ export function verifyLiveSessionClaims(
   if (claims.jti && store.sql.isTokenRevoked(claims.jti)) {
     return { valid: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
   }
+  if (claims.jti) {
+    const durableSession = store.sql.getUserSession(claims.jti);
+    if (durableSession) {
+      if (durableSession.revokedAt) {
+        return { valid: false, status: 401, error: 'Session has been revoked. Please sign in again.' };
+      }
+      if (Date.parse(durableSession.expiresAt) <= Date.now()) {
+        return { valid: false, status: 401, error: 'Session expired. Please sign in again.' };
+      }
+    }
+  }
 
   const db = store.snapshot();
 
@@ -239,6 +250,16 @@ export function createAuthGuards(store: CommerceStore) {
     };
   }
 
+  const isAdminMfaRequired = (): boolean => process.env.ENFORCE_ADMIN_MFA === 'true';
+
+  const SENSITIVE_ADMIN_PERMISSIONS = new Set<PermissionKey>([
+    'finance.manage',
+    'access.manage',
+    'system.manage',
+    'integrations.manage',
+    'marketplace.manage',
+  ]);
+
   function requirePermission(permission: PermissionKey) {
     return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
       res.setHeader('Cache-Control', 'no-store');
@@ -262,6 +283,20 @@ export function createAuthGuards(store: CommerceStore) {
         res.status(403).json({ error: `Missing permission: ${permission}` });
         return;
       }
+      // C05: Enforce verified MFA on sensitive finance/security/RBAC mutations when ENFORCE_ADMIN_MFA=true
+      const isMutation = req.method !== 'GET' && req.method !== 'HEAD';
+      if (
+        isAdminMfaRequired() &&
+        isMutation &&
+        SENSITIVE_ADMIN_PERMISSIONS.has(permission) &&
+        !verified.claims.mfaVerified
+      ) {
+        res.status(403).json({
+          error: 'Multi-factor authentication (MFA) verification is required for this privileged operation.',
+          code: 'MFA_REQUIRED',
+        });
+        return;
+      }
       req.auth = verified.claims;
       next();
     };
@@ -269,6 +304,7 @@ export function createAuthGuards(store: CommerceStore) {
 
   function requireSuperAdmin() {
     return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+      res.setHeader('Cache-Control', 'no-store');
       const token = extractBearerToken(req);
       if (!token) {
         res.status(401).json({ error: 'Authentication required' });
@@ -282,6 +318,14 @@ export function createAuthGuards(store: CommerceStore) {
       const perms = Array.isArray(verified.claims.permissions) ? verified.claims.permissions : [];
       if (verified.claims.role !== 'ADMIN' || !perms.includes('*')) {
         res.status(403).json({ error: 'Requires Super Admin authorization' });
+        return;
+      }
+      // C05: Mandatory MFA enforcement for Super Admin actions when ENFORCE_ADMIN_MFA=true
+      if (isAdminMfaRequired() && !verified.claims.mfaVerified) {
+        res.status(403).json({
+          error: 'Multi-factor authentication (MFA) verification is required for Super Admin operations.',
+          code: 'MFA_REQUIRED',
+        });
         return;
       }
       req.auth = verified.claims;

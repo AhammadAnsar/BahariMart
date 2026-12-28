@@ -233,11 +233,13 @@ export interface CartItemInput {
   productId: string;
   variantId: string;
   quantity: number;
+  sellerOfferId?: string;
 }
 
 export interface VendorSplitLine {
   productId: string;
   variantId: string;
+  sellerOfferId?: string;
   sku: string;
   titleEn: string;
   titleBn: string;
@@ -395,6 +397,8 @@ const BANGLISH_SYNONYM_MAP: Record<string, string[]> = {
   boi: ['বই', 'book', 'books', 'literature', 'সাহিত্য', 'উপন্যাস'],
   book: ['বই', 'boi', 'সাহিত্য'],
   books: ['বই', 'boi', 'সাহিত্য'],
+  uponnash: ['উপন্যাস', 'novel', 'বই', 'book'],
+  novel: ['উপন্যাস', 'uponnash', 'বই'],
   cha: ['চা', 'tea', 'sylhet', 'সিলেট'],
   tea: ['চা', 'cha', 'sylhet'],
   ghee: ['ঘি', 'ghi', 'bogura', 'বগুড়া', 'dairy'],
@@ -402,12 +406,39 @@ const BANGLISH_SYNONYM_MAP: Record<string, string[]> = {
   achar: ['আচার', 'pickle', 'mango', 'আম', 'rajshahi'],
   pickle: ['আচার', 'achar', 'আম'],
   aam: ['আম', 'mango', 'achar'],
-  chal: ['চাল', 'rice'],
-  gur: ['গুড়', 'jaggery'],
+  chal: ['চাল', 'rice', 'chinigura', 'চিনিগুঁড়া'],
+  gur: ['গুড়', 'jaggery', 'patali', 'পাটালি'],
+  masala: ['মসলা', 'moshla', 'spice', 'spices'],
+  moshla: ['মসলা', 'masala', 'spice'],
+  panjabi: ['পাঞ্জাবি', 'punjabi', 'fashion'],
+  sharee: ['শাড়ি', 'saree', 'jamdani', 'জামদানি'],
+  saree: ['শাড়ি', 'sharee', 'jamdani'],
+  ebook: ['ই-বুক', 'pdf', 'epub', 'digital', 'ডিজিটাল'],
+  digital: ['ডিজিটাল', 'ebook', 'template', 'download'],
+  laptop: ['ল্যাপটপ', 'computer', 'electronics'],
+  mobile: ['মোবাইল', 'phone', 'smartphone'],
+  watch: ['ঘড়ি', 'ghori', 'smartwatch'],
+  headphone: ['হেডফোন', 'earbuds', 'audio'],
+};
+
+const BENGALI_TO_LATIN_DIGITS: Record<string, string> = {
+  '০': '0',
+  '১': '1',
+  '২': '2',
+  '৩': '3',
+  '৪': '4',
+  '৫': '5',
+  '৬': '6',
+  '৭': '7',
+  '৮': '8',
+  '৯': '9',
 };
 
 export function normalizeSearchQuery(raw: string): string {
-  return raw
+  const nfc = raw
+    .normalize('NFC')
+    .replace(/[০-৯]/g, (ch) => BENGALI_TO_LATIN_DIGITS[ch] ?? ch);
+  return nfc
     .trim()
     .toLowerCase()
     .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
@@ -437,28 +468,105 @@ export function expandBengaliBanglishTerms(rawQuery: string): string[] {
   return Array.from(expanded);
 }
 
+function boundedLevenshtein(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  const al = a.length;
+  const bl = b.length;
+  if (Math.abs(al - bl) > maxDist) return maxDist + 1;
+  if (al === 0) return bl;
+  if (bl === 0) return al;
+
+  let prev = new Array<number>(bl + 1);
+  let curr = new Array<number>(bl + 1);
+  for (let j = 0; j <= bl; j++) prev[j] = j;
+
+  for (let i = 1; i <= al; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= bl; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[bl];
+}
+
 export function scoreCatalogMatch(product: ProductRecord, rawQuery: string): number {
   const normalized = normalizeSearchQuery(rawQuery);
   if (!normalized) return 1;
 
+  const compactQuery = normalized.replace(/[\s-]+/g, '');
+  const variantSkus = (product.variants || []).map((v) => normalizeSearchQuery(v.sku || ''));
+  const normalizedIsbn = product.bookMeta?.isbn
+    ? normalizeSearchQuery(product.bookMeta.isbn).replace(/[\s-]+/g, '')
+    : '';
+
+  // Exact SKU or ISBN match gets top priority
+  if (
+    compactQuery.length >= 3 &&
+    ((normalizedIsbn && normalizedIsbn === compactQuery) ||
+      variantSkus.some((sku) => sku && sku.replace(/[\s-]+/g, '') === compactQuery))
+  ) {
+    return 250;
+  }
+
   const terms = expandBengaliBanglishTerms(normalized);
-  const haystackTitle = `${product.titleEn} ${product.titleBn}`.toLowerCase();
+  const haystackTitle = normalizeSearchQuery(`${product.titleEn} ${product.titleBn}`);
   const bookParts = product.bookMeta
     ? `${product.bookMeta.authorName} ${product.bookMeta.authorNameBn} ${product.bookMeta.publisherName} ${product.bookMeta.publisherNameBn} ${product.bookMeta.isbn}`
     : '';
   const digitalParts = product.digitalMeta
     ? `${product.digitalMeta.fileFormat} ${product.digitalMeta.compatibility} ${product.digitalMeta.licenseType}`
     : '';
-  const haystackMeta = `${product.subtitleEn} ${product.subtitleBn} ${product.categoryEn} ${product.categoryBn} ${product.sellerName} ${bookParts} ${digitalParts} ${product.keywords.join(' ')}`.toLowerCase();
+  const skuParts = variantSkus.join(' ');
+  const haystackMeta = normalizeSearchQuery(
+    `${product.subtitleEn} ${product.subtitleBn} ${product.categoryEn} ${product.categoryBn} ${product.originEn} ${product.originBn} ${product.sellerName} ${bookParts} ${digitalParts} ${skuParts} ${(product.keywords || []).join(' ')}`
+  );
 
   let score = 0;
 
-  if (haystackTitle.includes(normalized)) score += 100;
-  if (haystackMeta.includes(normalized)) score += 45;
+  if (haystackTitle.includes(normalized)) score += 110;
+  if (haystackMeta.includes(normalized)) score += 50;
 
   for (const term of terms) {
-    if (haystackTitle.includes(term)) score += 35;
+    if (haystackTitle.includes(term)) score += 36;
     else if (haystackMeta.includes(term)) score += 18;
+  }
+
+  // Bounded typo tolerance (edit distance <= 1 for 4-6 char tokens, <= 2 for >= 7 char tokens)
+  if (score === 0) {
+    const queryTokens = normalized.split(' ').filter((t) => t.length >= 4);
+    if (queryTokens.length > 0) {
+      const candidateWords = Array.from(
+        new Set(
+          `${haystackTitle} ${haystackMeta}`
+            .split(' ')
+            .filter((w) => w.length >= 4)
+        )
+      );
+      for (const qt of queryTokens) {
+        const maxDist = qt.length >= 7 ? 2 : 1;
+        let bestDist = maxDist + 1;
+        for (const word of candidateWords) {
+          if (Math.abs(word.length - qt.length) > maxDist) continue;
+          const d = boundedLevenshtein(qt, word, maxDist);
+          if (d < bestDist) {
+            bestDist = d;
+            if (d === 1) break;
+          }
+        }
+        if (bestDist <= maxDist) {
+          score += bestDist === 1 ? 16 : 10;
+        }
+      }
+    }
   }
 
   return score;
@@ -533,6 +641,23 @@ export interface QuoteDynamicOptions {
     enabled: boolean;
   }>;
   enabledPaymentMethods?: PaymentMethod[];
+  sellerOffers?: Array<{
+    id: string;
+    productId: string;
+    variantId: string | null;
+    sellerId: string;
+    pricePoisha: number;
+    stock: number;
+    reservedStock: number;
+    unlimitedStock?: boolean;
+    status: string;
+  }>;
+  externalPromoOverride?: {
+    discountBdt: number;
+    shippingDiscountBdt?: number;
+    codeApplied: string | null;
+    eligibleProductIds?: string[];
+  };
 }
 
 export function splitCartIntoVendorOrders(
@@ -554,13 +679,21 @@ export function splitCartIntoVendorOrders(
   let hasPhysicalItems = false;
   let hasDigitalItems = false;
 
-  // Aggregate duplicate (productId, variantId) lines before stock checks (MED-01)
+  const sellerOfferMap = new Map(
+    (options?.sellerOffers ?? []).map((o) => [o.id, o])
+  );
+
+  // Aggregate duplicate (productId, variantId, sellerOfferId) lines before stock checks (MED-01)
   const aggregatedMap = new Map<string, CartItemInput>();
   for (const rawItem of cartItems) {
     if (!Number.isInteger(rawItem.quantity) || rawItem.quantity <= 0 || rawItem.quantity > 100) {
       throw new Error(`Invalid quantity for variant ${rawItem.variantId} (must be between 1 and 100)`);
     }
-    const key = `${rawItem.productId}::${rawItem.variantId}`;
+    const cleanOfferId =
+      typeof rawItem.sellerOfferId === 'string' && rawItem.sellerOfferId.trim()
+        ? rawItem.sellerOfferId.trim()
+        : undefined;
+    const key = `${rawItem.productId}::${rawItem.variantId}::${cleanOfferId ?? ''}`;
     const existing = aggregatedMap.get(key);
     if (existing) {
       const nextQty = existing.quantity + rawItem.quantity;
@@ -573,6 +706,7 @@ export function splitCartIntoVendorOrders(
         productId: rawItem.productId,
         variantId: rawItem.variantId,
         quantity: rawItem.quantity,
+        ...(cleanOfferId ? { sellerOfferId: cleanOfferId } : {}),
       });
     }
   }
@@ -582,28 +716,53 @@ export function splitCartIntoVendorOrders(
     if (!product || !product.active) {
       throw new Error(`Product ${item.productId} is unavailable`);
     }
-    const seller = sellerMap.get(product.sellerId);
-    if (sellers.length > 0 && (!seller || seller.status !== 'ACTIVE')) {
-      throw new Error(`Vendor "${seller?.storeName || product.sellerName}" is currently unavailable for orders`);
-    }
     const variant = product.variants.find((v) => v.id === item.variantId);
     if (!variant) {
       throw new Error(`Variant ${item.variantId} not found`);
     }
+
+    let effectiveSellerId = product.sellerId;
+    let effectiveUnitPriceBdt = variant.priceBdt;
 
     const productType = getProductType(product);
     const fulfillmentMode = getVariantFulfillmentMode(product, variant);
     const formatKind = getVariantFormatKind(product, variant);
     const unlimited = isVariantUnlimitedStock(product, variant);
 
-    if (!unlimited) {
-      const available = variant.stock - variant.reservedStock;
-      if (available < item.quantity) {
-        throw new Error(`Insufficient stock for ${product.titleEn} (${variant.labelEn})`);
+    if (item.sellerOfferId) {
+      const offer = sellerOfferMap.get(item.sellerOfferId);
+      if (
+        !offer ||
+        offer.status !== 'ACTIVE' ||
+        offer.productId !== product.id ||
+        (offer.variantId !== null && offer.variantId !== variant.id)
+      ) {
+        throw new Error(`Selected seller offer ${item.sellerOfferId} is unavailable`);
+      }
+      const offerSeller = sellerMap.get(offer.sellerId);
+      if (sellers.length > 0 && (!offerSeller || offerSeller.status !== 'ACTIVE')) {
+        throw new Error(`Selected seller is currently unavailable for orders`);
+      }
+      const offerAvailable = offer.stock - offer.reservedStock;
+      if (!unlimited && !offer.unlimitedStock && offerAvailable < item.quantity) {
+        throw new Error(`Insufficient stock for selected seller offer on ${product.titleEn} (${variant.labelEn})`);
+      }
+      effectiveSellerId = offer.sellerId;
+      effectiveUnitPriceBdt = Math.max(1, Math.round(offer.pricePoisha / 100));
+    } else {
+      const seller = sellerMap.get(product.sellerId);
+      if (sellers.length > 0 && (!seller || seller.status !== 'ACTIVE')) {
+        throw new Error(`Vendor "${seller?.storeName || product.sellerName}" is currently unavailable for orders`);
+      }
+      if (!unlimited) {
+        const available = variant.stock - variant.reservedStock;
+        if (available < item.quantity) {
+          throw new Error(`Insufficient stock for ${product.titleEn} (${variant.labelEn})`);
+        }
       }
     }
 
-    const lineTotalBdt = variant.priceBdt * item.quantity;
+    const lineTotalBdt = effectiveUnitPriceBdt * item.quantity;
     subtotalBdt += lineTotalBdt;
 
     if (fulfillmentMode === 'digital') {
@@ -623,16 +782,17 @@ export function splitCartIntoVendorOrders(
           )
         : undefined;
 
-    const existing = grouped.get(product.sellerId) ?? [];
+    const existing = grouped.get(effectiveSellerId) ?? [];
     existing.push({
       productId: product.id,
       variantId: variant.id,
+      ...(item.sellerOfferId ? { sellerOfferId: item.sellerOfferId } : {}),
       sku: variant.sku,
       titleEn: product.titleEn,
       titleBn: product.titleBn,
       variantLabelEn: variant.labelEn,
       variantLabelBn: variant.labelBn,
-      unitPriceBdt: variant.priceBdt,
+      unitPriceBdt: effectiveUnitPriceBdt,
       quantity: item.quantity,
       lineTotalBdt,
       productType,
@@ -649,7 +809,7 @@ export function splitCartIntoVendorOrders(
           : undefined,
       downloadFileName,
     });
-    grouped.set(product.sellerId, existing);
+    grouped.set(effectiveSellerId, existing);
   }
 
   let promoDiscountBdt = 0;
@@ -724,12 +884,32 @@ export function splitCartIntoVendorOrders(
     }
   }
 
+  // Support centralized PIM promotion rules engine override when no legacy offer applied
+  if (
+    promoDiscountBdt === 0 &&
+    options?.externalPromoOverride &&
+    options.externalPromoOverride.discountBdt > 0
+  ) {
+    promoDiscountBdt = Math.max(
+      0,
+      Math.min(subtotalBdt, Math.round(options.externalPromoOverride.discountBdt))
+    );
+    promoCodeApplied = options.externalPromoOverride.codeApplied;
+  }
+
   // Allocate promo discount strictly pro-rata across eligible vendor sub-orders (B12/D12)
   const vendorSplits: VendorSubOrderQuote[] = [];
   const sellerEntries = Array.from(grouped.entries());
+  const extEligibleIds = options?.externalPromoOverride?.eligibleProductIds;
   const vendorEligibleWeights = sellerEntries.map(([, items]) =>
     items
-      .filter((line) => isLineEligibleForOffer(line, matchedOfferForAllocation))
+      .filter((line) => {
+        if (matchedOfferForAllocation) return isLineEligibleForOffer(line, matchedOfferForAllocation);
+        if (Array.isArray(extEligibleIds) && extEligibleIds.length > 0) {
+          return extEligibleIds.includes(line.productId);
+        }
+        return true;
+      })
       .reduce((acc, i) => acc + i.lineTotalBdt, 0)
   );
   const vendorPromoShares =
@@ -829,6 +1009,13 @@ export function splitCartIntoVendorOrders(
       estimatedDays = hasDigitalItems
         ? `Instant Digital + ${delivery.estimatedDays} (Courier)`
         : delivery.estimatedDays;
+    }
+    if (
+      options?.externalPromoOverride?.shippingDiscountBdt &&
+      options.externalPromoOverride.shippingDiscountBdt > 0
+    ) {
+      feeBdt = Math.max(0, feeBdt - Math.round(options.externalPromoOverride.shippingDiscountBdt));
+      if (feeBdt === 0) freeDeliveryApplied = true;
     }
   }
 

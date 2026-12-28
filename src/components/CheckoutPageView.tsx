@@ -44,6 +44,7 @@ import { formatCurrencyBdt, formatNumber } from '../shared/localeFormat';
 import { api, type PublicStudioPayload } from '../lib/api';
 import { CommerceCtaLink } from './CommerceCtaButton';
 import { BdAddressPicker } from './BdAddressPicker';
+import { useDeliveryLocation } from './DeliveryLocationContext';
 import { OrderConfirmationCard } from './OrderConfirmationCard';
 
 interface CheckoutPageViewProps {
@@ -69,14 +70,20 @@ export function CheckoutPageView({
   publicStudio,
   preferredPromo,
 }: CheckoutPageViewProps) {
+  const deliveryLocation = useDeliveryLocation();
   const [form, setForm] = useState<CheckoutFormInput>({
     firstName: '',
     lastName: '',
     email: '',
     phone: '',
     bdAddress: createEmptyBdAddress(),
-    division: 'Dhaka Metro',
+    division: deliveryLocation.division,
   });
+  useEffect(() => {
+    if (!form.bdAddress.divisionId && form.division !== deliveryLocation.division) {
+      setForm((prev) => ({ ...prev, division: deliveryLocation.division }));
+    }
+  }, [deliveryLocation.division, form.bdAddress.divisionId, form.division]);
   const [fieldErrors, setFieldErrors] = useState<CheckoutValidationResult['errors']>({});
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('COD');
   const [promoDraft, setPromoDraft] = useState('');
@@ -354,11 +361,15 @@ export function CheckoutPageView({
   };
 
   const handleAddressChange = (nextAddr: BdAddressSelection) => {
+    const resolvedZone = resolveDeliveryZoneFromAddress(nextAddr);
     setForm((prev) => ({
       ...prev,
       bdAddress: nextAddr,
-      division: resolveDeliveryZoneFromAddress(nextAddr),
+      division: resolvedZone,
     }));
+    if (nextAddr.divisionId) {
+      deliveryLocation.setDivision(resolvedZone);
+    }
     setFieldErrors((prev) => {
       if (!prev.bdAddress) return prev;
       const next = { ...prev };
@@ -468,48 +479,48 @@ export function CheckoutPageView({
   }, 0);
 
   return (
-    <main className="bg-[#FAF8F3] py-7 sm:py-9 pb-20">
+    <main className="bg-[#FAFAF8] py-7 sm:py-9 pb-20">
       <div className="max-w-[1160px] mx-auto px-4 sm:px-6 space-y-6">
-        {/* HelloSquare Centered Checkout Header + Breadcrumb + Account Prompt */}
+        {/* Centered Checkout Header + Breadcrumb + Account Prompt */}
         <div className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <button
               type="button"
               onClick={onOpenCart}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#646464] hover:text-[#F2852A] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#52525B] hover:text-[#14532D] transition-colors cursor-pointer"
             >
               <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
               <span>{lang === 'bn' ? 'কার্ট এডিট করুন' : 'Edit Cart'}</span>
             </button>
 
-            <div className="inline-flex items-center gap-1.5 text-xs text-[#646464]">
+            <div className="inline-flex items-center gap-1.5 text-xs text-[#52525B]">
               <button
                 type="button"
                 onClick={() => onNavigate({ kind: 'home' })}
-                className="hover:text-[#F2852A] cursor-pointer"
+                className="hover:text-[#14532D] cursor-pointer"
               >
                 {lang === 'bn' ? 'হোম' : 'Home'}
               </button>
-              <ChevronRight className="w-3.5 h-3.5 text-[#9A9A9A]" aria-hidden="true" />
-              <span className="font-semibold text-[#232930]">
+              <ChevronRight className="w-3.5 h-3.5 text-[#A1A1AA]" aria-hidden="true" />
+              <span className="font-semibold text-[#18181B]">
                 {lang === 'bn' ? 'চেকআউট' : 'Checkout'}
               </span>
             </div>
           </div>
 
           <div className="text-center space-y-1.5">
-            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#232930]">
+            <h1 className="font-editorial text-2xl sm:text-3xl font-bold tracking-tight text-[#18181B]">
               {lang === 'bn' ? 'চেকআউট' : 'Checkout'}
             </h1>
-            <p className="text-xs sm:text-sm text-[#646464]">
+            <p className="text-xs sm:text-sm text-[#52525B]">
               {lang === 'bn'
                 ? 'ডেলিভারি ঠিকানা ও পেমেন্ট পদ্ধতি দিয়ে কয়েক সেকেন্ডেই অর্ডার সম্পন্ন করুন'
                 : 'Complete your shipping address and payment method in one fast step'}
             </p>
           </div>
 
-          <div className="bg-white border border-[#DFDDD6] rounded-[6px] px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <span className="text-[#646464]">
+          <div className="bg-white border border-[#E5E4DF] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <span className="text-[#52525B]">
               {lang === 'bn'
                 ? 'আগে থেকেই অ্যাকাউন্ট আছে? দ্রুত অর্ডার ও ট্র্যাকিংয়ের জন্য লগইন করুন।'
                 : 'Have an account? Sign in for saved addresses & instant tracking.'}
@@ -518,11 +529,11 @@ export function CheckoutPageView({
               <button
                 type="button"
                 onClick={() => onNavigate({ kind: 'account' })}
-                className="font-semibold text-[#F2852A] hover:underline cursor-pointer"
+                className="font-semibold text-[#14532D] hover:underline cursor-pointer"
               >
                 {lang === 'bn' ? 'লগইন / রেজিস্টার' : 'Login / Register'}
               </button>
-              <span className="inline-flex items-center gap-1 text-[#20A564] font-semibold">
+              <span className="inline-flex items-center gap-1 text-[#15803D] font-semibold">
                 <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>SSL Secured</span>
               </span>
@@ -539,10 +550,10 @@ export function CheckoutPageView({
             className="lg:col-span-7 xl:col-span-8 space-y-5"
           >
             {/* SECTION 1: Delivery / Contact Information */}
-            <section className="bg-white border border-[#DFDDD6] rounded-[6px] p-5 sm:p-7 space-y-5">
-              <div className="flex items-center gap-2.5 pb-2 border-b border-[#F0EEE8]">
-                <MapPin className="w-4 h-4 text-[#F2852A]" aria-hidden="true" />
-                <h2 className="font-editorial text-base sm:text-lg font-bold text-[#232930]">
+            <section className="bg-white border border-[#E5E4DF] rounded-2xl p-5 sm:p-7 space-y-5">
+              <div className="flex items-center gap-2.5 pb-2 border-b border-[#E5E4DF]/70">
+                <MapPin className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+                <h2 className="font-editorial text-base sm:text-lg font-bold text-[#18181B]">
                   {requiresShippingAddress
                     ? lang === 'bn'
                       ? '১. ডেলিভারি ঠিকানা ও যোগাযোগ'
@@ -557,12 +568,12 @@ export function CheckoutPageView({
                 <div>
                   <label
                     htmlFor="chk-phone"
-                    className="block text-xs font-semibold text-[#232930] mb-1.5"
+                    className="block text-xs font-semibold text-[#18181B] mb-1.5"
                   >
                     {lang === 'bn' ? 'মোবাইল নম্বর *' : 'Mobile Number *'}
                   </label>
                   <div className="relative flex items-center">
-                    <span className="h-11 px-3 rounded-l-[4px] border border-r-0 border-[#DFDDD6] bg-[#FAF8F3] text-xs font-bold font-mono-tabular text-[#232930] inline-flex items-center shrink-0">
+                    <span className="h-11 px-3 rounded-l-lg border border-r-0 border-[#E5E4DF] bg-[#F3F2EE] text-xs font-bold font-mono-tabular text-[#18181B] inline-flex items-center shrink-0">
                       +88
                     </span>
                     <input
@@ -572,15 +583,15 @@ export function CheckoutPageView({
                       value={form.phone}
                       onChange={(e) => updateField('phone', e.target.value)}
                       placeholder="017XXXXXXXX"
-                      className={`w-full h-11 px-3 pr-9 rounded-r-[4px] border text-sm font-mono-tabular text-[#232930] placeholder:text-[#9A9A9A] focus:outline-none transition-colors ${
+                      className={`w-full h-11 px-3 pr-9 rounded-r-lg border text-sm font-mono-tabular text-[#18181B] placeholder:text-[#A1A1AA] focus:outline-none transition-colors ${
                         fieldErrors.phone
                           ? 'border-red-400 focus:border-red-600'
-                          : 'border-[#DFDDD6] focus:border-[#F2852A]'
+                          : 'border-[#E5E4DF] focus:border-[#14532D]'
                       }`}
                     />
                     {autofillLoading && (
                       <Loader2
-                        className="w-4 h-4 text-[#F2852A] animate-spin absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                        className="w-4 h-4 text-[#14532D] animate-spin absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
                         aria-hidden="true"
                       />
                     )}
@@ -710,21 +721,21 @@ export function CheckoutPageView({
               )}
             </section>
 
-            {/* SECTION 2: Payment Method & Submit (HelloSquare Selectable Tiles) */}
-            <section className="bg-white border border-[#DFDDD6] rounded-[6px] p-5 sm:p-7 space-y-5">
-              <div className="flex items-center gap-2.5 pb-2 border-b border-[#F0EEE8]">
-                <CreditCard className="w-4 h-4 text-[#F2852A]" aria-hidden="true" />
-                <h2 className="font-editorial text-base sm:text-lg font-bold text-[#232930]">
+            {/* SECTION 2: Payment Method & Submit */}
+            <section className="bg-white border border-[#E5E4DF] rounded-2xl p-5 sm:p-7 space-y-5">
+              <div className="flex items-center gap-2.5 pb-2 border-b border-[#E5E4DF]/70">
+                <CreditCard className="w-4 h-4 text-[#14532D]" aria-hidden="true" />
+                <h2 className="font-editorial text-base sm:text-lg font-bold text-[#18181B]">
                   {lang === 'bn' ? '২. পেমেন্ট পদ্ধতি' : '2. Payment Method'}
                 </h2>
               </div>
 
               {riskPreview && (riskPreview.noticeEn || riskPreview.noticeBn) && (
                 <div
-                  className={`p-3.5 rounded-[4px] border text-xs flex items-start gap-2.5 ${
+                  className={`p-3.5 rounded-lg border text-xs flex items-start gap-2.5 ${
                     !riskPreview.codAllowed
                       ? 'bg-red-50 border-red-200 text-red-800'
-                      : 'bg-[#FEF3E8] border-[#F2852A]/40 text-[#9A4A00]'
+                      : 'bg-[#FEF6EC] border-[#F5D5AD] text-[#9A4206]'
                   }`}
                 >
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -746,21 +757,21 @@ export function CheckoutPageView({
                       type="button"
                       disabled={disabled}
                       onClick={() => !disabled && setPaymentMethod(opt.id)}
-                      className={`p-4 rounded-[4px] border text-left transition-all flex items-start justify-between gap-3 ${
+                      className={`p-4 rounded-xl border text-left transition-all flex items-start justify-between gap-3 ${
                         disabled
-                          ? 'border-[#ECEAE3] bg-[#FAF8F3] text-[#9A9A9A] opacity-60 cursor-not-allowed'
+                          ? 'border-[#E5E4DF] bg-[#F3F2EE] text-[#A1A1AA] opacity-60 cursor-not-allowed'
                           : selected
-                            ? 'border-[#F2852A] bg-[#FEF3E8] text-[#232930] cursor-pointer shadow-2xs'
-                            : 'border-[#DFDDD6] bg-white hover:border-[#F2852A] text-[#232930] cursor-pointer'
+                            ? 'border-[#14532D] bg-[#EDF5F0] text-[#18181B] cursor-pointer shadow-2xs'
+                            : 'border-[#E5E4DF] bg-white hover:border-[#14532D]/60 text-[#18181B] cursor-pointer'
                       }`}
                     >
                       <div>
                         <p className="text-sm font-bold">{opt.title}</p>
-                        <p className="text-xs mt-0.5 text-[#646464]">{opt.desc}</p>
+                        <p className="text-xs mt-0.5 text-[#52525B]">{opt.desc}</p>
                       </div>
                       <span
                         className={`w-4 h-4 rounded-full border mt-0.5 flex items-center justify-center shrink-0 ${
-                          selected ? 'border-[#F2852A] bg-[#F2852A]' : 'border-[#CFCBC2]'
+                          selected ? 'border-[#14532D] bg-[#14532D]' : 'border-[#CFCBC2]'
                         }`}
                       >
                         {selected && <span className="w-1.5 h-1.5 rounded-full bg-white" />}
@@ -774,14 +785,14 @@ export function CheckoutPageView({
                 const activeOpt = paymentOptions.find((o) => o.id === paymentMethod);
                 if (!activeOpt?.instructions) return null;
                 return (
-                  <p className="text-xs text-[#646464] bg-[#FAF8F3] border border-[#ECEAE3] rounded-[4px] px-4 py-2.5">
+                  <p className="text-xs text-[#52525B] bg-[#F3F2EE] border border-[#E5E4DF] rounded-lg px-4 py-2.5">
                     {activeOpt.instructions}
                   </p>
                 );
               })()}
 
               {!codAllowedByCart && (
-                <p className="text-xs text-[#9A4A00] bg-[#FEF3E8] border border-[#F2852A]/40 rounded-[4px] px-4 py-3">
+                <p className="text-xs text-[#9A4206] bg-[#FEF6EC] border border-[#F5D5AD] rounded-lg px-4 py-3">
                   {lang === 'bn'
                     ? 'কার্টে ডিজিটাল পণ্য বা ই-বুক থাকায় ক্যাশ অন ডেলিভারি (COD) প্রযোজ্য নয়। অনলাইন পেমেন্ট নির্বাচন করুন।'
                     : 'Cash on Delivery is unavailable because your cart contains digital items. Please choose an online payment method.'}
@@ -789,7 +800,7 @@ export function CheckoutPageView({
               )}
 
               {quote && quote.vendorSplits.length > 1 && (
-                <p className="text-xs text-[#646464]">
+                <p className="text-xs text-[#52525B]">
                   {lang === 'bn'
                     ? `অর্ডারটি ${formatNumber(quote.vendorSplits.length, 'bn')}টি ভেন্ডরের মাধ্যমে আলাদাভাবে প্রসেস হবে।`
                     : `This order will be fulfilled across ${quote.vendorSplits.length} verified vendors.`}
@@ -797,7 +808,7 @@ export function CheckoutPageView({
               )}
 
               {submitError && (
-                <div className="p-3.5 bg-red-50 border border-red-200 rounded-[4px] text-xs text-red-700">
+                <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
                   {submitError}
                 </div>
               )}
@@ -806,7 +817,7 @@ export function CheckoutPageView({
                 <button
                   type="submit"
                   disabled={submitting || !quote}
-                  className="w-full py-3.5 px-7 bg-[#F2852A] hover:bg-[#D96F17] text-white text-sm font-bold uppercase tracking-wide rounded-[4px] transition-colors cursor-pointer disabled:opacity-50 shadow-xs"
+                  className="w-full py-3.5 px-7 bg-[#14532D] hover:bg-[#0F3F22] text-white text-sm font-bold tracking-wide rounded-lg transition-colors cursor-pointer disabled:opacity-50 shadow-xs"
                 >
                   {submitting
                     ? lang === 'bn'

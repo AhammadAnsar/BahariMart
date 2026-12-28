@@ -5,6 +5,7 @@ import type { AppRoute } from '../shared/router';
 import { t } from '../i18n/copy';
 
 export interface CategorySummary {
+  id?: string;
   slug: string;
   nameEn: string;
   nameBn: string;
@@ -62,7 +63,7 @@ export function StorefrontSubnav({
       <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <form
           onSubmit={handleSearchSubmit}
-          className="flex-1 max-w-2xl flex items-stretch border border-zinc-200 focus-within:border-zinc-900 rounded-lg overflow-hidden bg-zinc-50/70 focus-within:bg-white transition-colors"
+          className="flex-1 max-w-2xl flex items-stretch border border-[#E5E4DF] focus-within:border-[#14532D] rounded-lg overflow-hidden bg-[#FAFAF8] focus-within:bg-white transition-colors"
         >
           <label htmlFor="search-scope" className="sr-only">
             {lang === 'bn' ? 'বিভাগ নির্বাচন' : 'Search scope'}
@@ -112,7 +113,7 @@ export function StorefrontSubnav({
 
           <button
             type="submit"
-            className="h-10 px-4 bg-zinc-900 hover:bg-zinc-800 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            className="h-10 px-4 bg-[#14532D] hover:bg-[#0F3F22] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             <Search className="w-3.5 h-3.5" aria-hidden="true" />
             <span>{copy.searchButton}</span>

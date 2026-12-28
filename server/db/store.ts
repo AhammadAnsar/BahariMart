@@ -2483,18 +2483,24 @@ export class CommerceStore {
    * or initializes fresh seed data. Never silently wipes a corrupted SQLite DB.
    */
   private loadOrMigrate(): DatabaseState {
+    const isProd = process.env.NODE_ENV === 'production';
+
+    // D03: Hard-block demo data seeding in production to prevent fake GMV/orders/reviews contamination
+    if (isProd && process.env.SEED_DEMO_DATA === 'true') {
+      throw new Error(
+        'FATAL: SEED_DEMO_DATA=true is prohibited in NODE_ENV=production. Remove SEED_DEMO_DATA from production environment.'
+      );
+    }
+
+    const allowDemoSeed = !isProd && process.env.SEED_DEMO_DATA !== 'false';
+
     if (this.sql.isInitialized()) {
-      const loaded = this.sql.readFullState(() => buildInitialSeedState());
-      if (this.ensureWxrCatalogSeed(loaded)) {
+      const loaded = this.sql.readFullState(() => buildMinimalMasterState());
+      if (allowDemoSeed && this.ensureWxrCatalogSeed(loaded)) {
         this.sql.writeFullState(loaded);
       }
       return loaded;
     }
-
-    const isProd = process.env.NODE_ENV === 'production';
-    const allowDemoSeed = isProd
-      ? process.env.SEED_DEMO_DATA === 'true'
-      : process.env.SEED_DEMO_DATA !== 'false';
 
     // Check for legacy JSON data to migrate losslessly (storage dir first, then workspace 0/ only when using default storage)
     const defaultStoragePath = path.resolve(process.cwd(), process.env.STORAGE_DIR || './storage');
@@ -2519,7 +2525,7 @@ export class CommerceStore {
       return this.sql.readFullState(() => buildMinimalMasterState());
     }
 
-    // D03: In production without SEED_DEMO_DATA=true, bootstrap clean master data only (zero fake orders/reviews/GMV)
+    // D03: In production or when SEED_DEMO_DATA=false, bootstrap clean master data only (zero fake orders/reviews/GMV)
     if (!allowDemoSeed) {
       const clean = buildMinimalMasterState();
       this.sql.writeFullState(clean);
@@ -2548,6 +2554,20 @@ export class CommerceStore {
    * Eliminates cross-instance lost updates and guarantees full rollback on error.
    */
   public mutate<T>(fn: (draft: DatabaseState) => T): T {
+    return this.mutateWithSqlHook(fn);
+  }
+
+  /**
+   * Single-transaction ACID mutation with post-write SQL hook (Regression A / B01 / B02):
+   * Runs `fn(draft)`, persists relational state via `writeFullState(draft)`, AND executes
+   * `afterWriteInTx(result, draft)` INSIDE the exact same SQLite `BEGIN IMMEDIATE` transaction.
+   * If `afterWriteInTx` throws (e.g., idempotency/reservation/payment-intent/outbox failure),
+   * SQLite rolls back the entire transaction and in-memory `this.state` remains untouched.
+   */
+  public mutateWithSqlHook<T>(
+    fn: (draft: DatabaseState) => T,
+    afterWriteInTx?: (result: T, draft: DatabaseState) => void
+  ): T {
     return this.sql.inTransaction(() => {
       const liveRevision = this.sql.getRevision();
       if (liveRevision !== this.cachedRevision) {
@@ -2557,6 +2577,9 @@ export class CommerceStore {
       const draft = structuredClone(this.state);
       const result = fn(draft);
       this.sql.writeFullState(draft);
+      if (afterWriteInTx) {
+        afterWriteInTx(result, draft);
+      }
       this.state = draft;
       this.cachedRevision = this.sql.getRevision();
       return result;
