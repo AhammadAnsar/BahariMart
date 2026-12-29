@@ -2,6 +2,7 @@ import { isProductPublishable, type ProductRecord } from '../../src/shared/comme
 import { poishaToBdt } from '../../src/shared/money';
 import { TOPICS } from '../../src/shared/router';
 import { computeBundleAvailabilityAndPricing, evaluateCollectionProducts } from '../../src/shared/merchandisingEngine';
+import { normalizeBrandingSettings } from '../../src/shared/contentAndSystem';
 import type { DatabaseState } from '../db/store';
 import type { PimRepository } from '../db/pimRepository';
 
@@ -13,6 +14,7 @@ export interface SsrRouteMetadata {
   robots: string;
   ogType: 'website' | 'product' | 'article';
   ogImage?: string;
+  faviconUrl?: string;
   hreflang?: Record<string, string>;
   jsonLd?: Record<string, unknown>;
   bodyHtml?: string;
@@ -402,10 +404,17 @@ export function resolveSsrRouteMetadata(
   const facetedQuery = hasFacetedCrawlTrapQuery(options?.query);
   const baseUrl = baseUrlRaw.replace(/\/+$/, '');
   const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/';
-  const siteName = 'BahariMart';
+  const branding = normalizeBrandingSettings(db.systemSettings?.branding, db.systemSettings?.general);
+  const siteName = branding.storeNameEn || 'BahariMart';
+  const defaultFavicon = branding.faviconUrl || undefined;
+  const defaultOgImage = branding.socialShareImageUrl
+    ? branding.socialShareImageUrl.startsWith('http')
+      ? branding.socialShareImageUrl
+      : `${baseUrl}${branding.socialShareImageUrl}`
+    : undefined;
   const defaultDesc =
     db.seoConfig?.defaultMetaDescEn ||
-    'BahariMart Bangladesh — Authentic Organic Pantry, Classic Bengali Books, and Instant Digital Products.';
+    `${siteName} Bangladesh — Authentic Organic Pantry, Classic Bengali Books, and Instant Digital Products.`;
 
   if (PRIVATE_NOINDEX_PREFIXES.some((p) => cleanPath === p || cleanPath.startsWith(`${p}/`))) {
     return {
@@ -415,19 +424,21 @@ export function resolveSsrRouteMetadata(
       canonicalUrl: `${baseUrl}${cleanPath}`,
       robots: 'noindex, nofollow',
       ogType: 'website',
+      faviconUrl: defaultFavicon,
+      ogImage: defaultOgImage,
     };
   }
 
   if (STATIC_PUBLIC_PATHS.has(cleanPath)) {
     const labelMap: Record<string, string> = {
-      '/': 'BahariMart — Authentic Bangladesh Organic Pantry, Books & Digital Marketplace',
-      '/books': 'Books & E-Books — BahariMart Bangladesh',
-      '/digital': 'Digital Products, Forms & Templates — BahariMart Bangladesh',
-      '/physical': 'Organic Pantry & Physical Superstore — BahariMart Bangladesh',
-      '/offers': 'Active Offers & Promo Codes — BahariMart Bangladesh',
-      '/blog': 'Editorial Journal & Guides — BahariMart Bangladesh',
-      '/brands': 'Verified Brands Directory — BahariMart Bangladesh',
-      '/collections': 'Curated Collections — BahariMart Bangladesh',
+      '/': `${siteName} — ${branding.taglineEn || 'Authentic Bangladesh Organic Pantry, Books & Digital Marketplace'}`,
+      '/books': `Books & E-Books — ${siteName} Bangladesh`,
+      '/digital': `Digital Products, Forms & Templates — ${siteName} Bangladesh`,
+      '/physical': `Organic Pantry & Physical Superstore — ${siteName} Bangladesh`,
+      '/offers': `Active Offers & Promo Codes — ${siteName} Bangladesh`,
+      '/blog': `Editorial Journal & Guides — ${siteName} Bangladesh`,
+      '/brands': `Verified Brands Directory — ${siteName} Bangladesh`,
+      '/collections': `Curated Collections — ${siteName} Bangladesh`,
     };
     const title = labelMap[cleanPath] || `${siteName} Bangladesh`;
     const publishable = db.products.filter((p) => isProductPublishable(p, db.sellers));
@@ -448,13 +459,22 @@ export function resolveSsrRouteMetadata(
       canonicalUrl,
       robots: facetedQuery ? 'noindex, follow' : 'index, follow',
       ogType: 'website',
+      ogImage: defaultOgImage,
+      faviconUrl: defaultFavicon,
       hreflang: buildDefaultHreflang(canonicalUrl),
       jsonLd: db.seoConfig?.enableJsonLdOrganization
         ? {
             '@context': 'https://schema.org',
             '@type': 'Organization',
-            name: 'BahariMart',
+            name: siteName,
             url: baseUrl,
+            ...(branding.primaryLogoUrl
+              ? {
+                  logo: branding.primaryLogoUrl.startsWith('http')
+                    ? branding.primaryLogoUrl
+                    : `${baseUrl}${branding.primaryLogoUrl}`,
+                }
+              : {}),
           }
         : undefined,
       bodyHtml,
@@ -861,6 +881,8 @@ export function injectSsrMetadataIntoHtml(templateHtml: string, meta: SsrRouteMe
   const headTags = [
     `<meta name="robots" content="${safeRobots}" />`,
     `<link rel="canonical" href="${safeCanonical}" />`,
+    `<link rel="manifest" href="/manifest.webmanifest" />`,
+    meta.faviconUrl ? `<link rel="icon" href="${escapeHtml(meta.faviconUrl)}" />` : '',
     ...hreflangTags,
     `<meta property="og:type" content="${meta.ogType}" />`,
     `<meta property="og:url" content="${safeCanonical}" />`,

@@ -117,6 +117,267 @@ export interface TelemetryStats {
   updatedAt: string;
 }
 
+export type BrandFontPreset = 'editorial-forest' | 'modern-sans' | 'classic-bangla';
+
+export interface BrandingSettings {
+  storeNameEn: string;
+  storeNameBn: string;
+  shortName: string;
+  taglineEn: string;
+  taglineBn: string;
+  primaryLogoUrl: string;
+  primaryLogoMediaId: string;
+  darkLogoUrl: string;
+  darkLogoMediaId: string;
+  compactLogoUrl: string;
+  compactLogoMediaId: string;
+  faviconUrl: string;
+  faviconMediaId: string;
+  pwaIconUrl: string;
+  pwaIconMediaId: string;
+  socialShareImageUrl: string;
+  socialShareImageMediaId: string;
+  primaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  surfaceColor: string;
+  inkColor: string;
+  fontPreset: BrandFontPreset;
+  legalBusinessName: string;
+  tradeLicenseNo: string;
+  binVatNumber: string;
+  invoiceHeaderNote: string;
+  invoiceFooterNote: string;
+  supportPhone: string;
+  supportEmail: string;
+  whatsappNumber: string;
+  businessAddressEn: string;
+  businessAddressBn: string;
+  facebookUrl: string;
+  instagramUrl: string;
+  youtubeUrl: string;
+  copyrightTextEn: string;
+  copyrightTextBn: string;
+  updatedAt: string;
+}
+
+export const APPROVED_BRAND_PALETTES: Array<{
+  id: string;
+  label: string;
+  primaryColor: string;
+  accentColor: string;
+  backgroundColor: string;
+  surfaceColor: string;
+  inkColor: string;
+}> = [
+  {
+    id: 'bahari-forest',
+    label: 'Bahari Forest & Amber (Default)',
+    primaryColor: '#14532D',
+    accentColor: '#B45309',
+    backgroundColor: '#FAFAF8',
+    surfaceColor: '#FFFFFF',
+    inkColor: '#18181B',
+  },
+  {
+    id: 'bengal-emerald',
+    label: 'Bengal Emerald & Terracotta',
+    primaryColor: '#065F46',
+    accentColor: '#C2410C',
+    backgroundColor: '#FAF9F6',
+    surfaceColor: '#FFFFFF',
+    inkColor: '#1C1917',
+  },
+  {
+    id: 'dhaka-indigo',
+    label: 'Dhaka Slate & Gold',
+    primaryColor: '#1E3A5F',
+    accentColor: '#B45309',
+    backgroundColor: '#F8FAFC',
+    surfaceColor: '#FFFFFF',
+    inkColor: '#0F172A',
+  },
+  {
+    id: 'jamdani-crimson',
+    label: 'Jamdani Maroon & Brass',
+    primaryColor: '#7F1D1D',
+    accentColor: '#A16207',
+    backgroundColor: '#FDFBF7',
+    surfaceColor: '#FFFFFF',
+    inkColor: '#18181B',
+  },
+];
+
+export const APPROVED_FONT_PRESETS: Array<{
+  id: BrandFontPreset;
+  labelEn: string;
+  labelBn: string;
+  headingFont: string;
+  bodyFont: string;
+}> = [
+  {
+    id: 'editorial-forest',
+    labelEn: 'Manrope + Noto Serif Bengali (Editorial)',
+    labelBn: 'Manrope + Noto Serif Bengali (এডিটোরিয়াল)',
+    headingFont: '"Noto Serif Bengali", "Manrope", Georgia, serif',
+    bodyFont: '"Manrope", "Noto Sans Bengali", system-ui, sans-serif',
+  },
+  {
+    id: 'modern-sans',
+    labelEn: 'Manrope + Noto Sans Bengali (Clean UI)',
+    labelBn: 'Manrope + Noto Sans Bengali (মডার্ন UI)',
+    headingFont: '"Manrope", "Noto Sans Bengali", system-ui, sans-serif',
+    bodyFont: '"Manrope", "Noto Sans Bengali", system-ui, sans-serif',
+  },
+  {
+    id: 'classic-bangla',
+    labelEn: 'Noto Serif Bengali + Manrope (Bookhouse)',
+    labelBn: 'Noto Serif Bengali + Manrope (বুকহাউস)',
+    headingFont: '"Noto Serif Bengali", Georgia, serif',
+    bodyFont: '"Noto Sans Bengali", "Manrope", system-ui, sans-serif',
+  },
+];
+
+export function isValidHexColor(value: string): boolean {
+  return /^#[0-9A-Fa-f]{6}$/.test((value || '').trim());
+}
+
+export function sanitizeBrandAssetUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  if (/^(javascript|data|vbscript):/i.test(trimmed)) return '';
+  if (/\.svg(\?.*)?$/i.test(trimmed)) return '';
+  if (trimmed.startsWith('/')) return trimmed.slice(0, 500);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().slice(0, 500);
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export function sanitizeBrandSocialUrl(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString().slice(0, 300);
+    }
+  } catch {
+    return '';
+  }
+  return '';
+}
+
+export function createDefaultBrandingSettings(nowIso = new Date().toISOString()): BrandingSettings {
+  return {
+    storeNameEn: 'BahariMart',
+    storeNameBn: 'বাহারি মার্ট',
+    shortName: 'BahariMart',
+    taglineEn: 'Multi-Vendor Superstore Bangladesh',
+    taglineBn: 'বাংলাদেশের আধুনিক মাল্টি-ভেন্ডর সুপারস্টোর',
+    primaryLogoUrl: '',
+    primaryLogoMediaId: '',
+    darkLogoUrl: '',
+    darkLogoMediaId: '',
+    compactLogoUrl: '',
+    compactLogoMediaId: '',
+    faviconUrl: '',
+    faviconMediaId: '',
+    pwaIconUrl: '',
+    pwaIconMediaId: '',
+    socialShareImageUrl: '',
+    socialShareImageMediaId: '',
+    primaryColor: '#14532D',
+    accentColor: '#B45309',
+    backgroundColor: '#FAFAF8',
+    surfaceColor: '#FFFFFF',
+    inkColor: '#18181B',
+    fontPreset: 'editorial-forest',
+    legalBusinessName: 'BahariMart Commerce',
+    tradeLicenseNo: '',
+    binVatNumber: '',
+    invoiceHeaderNote: 'Verified Marketplace Invoice — Bangladesh',
+    invoiceFooterNote: 'Thank you for shopping with BahariMart. Keep this invoice for warranty and returns.',
+    supportPhone: '01970447979',
+    supportEmail: 'baharimart.sales@gmail.com',
+    whatsappNumber: '8801970447979',
+    businessAddressEn: 'Boxgonj Bazar, Nangalkot, Cumilla',
+    businessAddressBn: 'বক্সগঞ্জ বাজার, নাঙ্গলকোট, কুমিল্লা',
+    facebookUrl: 'https://www.facebook.com/baharimart',
+    instagramUrl: '',
+    youtubeUrl: '',
+    copyrightTextEn: '© BahariMart. All rights reserved.',
+    copyrightTextBn: '© বাহারি মার্ট। সর্বস্বত্ব সংরক্ষিত।',
+    updatedAt: nowIso,
+  };
+}
+
+export function normalizeBrandingSettings(
+  input?: Partial<BrandingSettings> | null,
+  fallback?: Partial<SystemSettings['general']> | null
+): BrandingSettings {
+  const base = createDefaultBrandingSettings();
+  const src = input || {};
+  const validPreset = APPROVED_FONT_PRESETS.some((p) => p.id === src.fontPreset)
+    ? (src.fontPreset as BrandFontPreset)
+    : base.fontPreset;
+  const pickStr = (v: unknown, fb: string, maxLen = 180) =>
+    typeof v === 'string' && v.trim() ? v.trim().slice(0, maxLen) : fb;
+  const pickOptStr = (v: unknown, fb: string, maxLen = 240) =>
+    typeof v === 'string' ? v.trim().slice(0, maxLen) : fb;
+  const pickHex = (v: unknown, fb: string) =>
+    typeof v === 'string' && isValidHexColor(v) ? v.trim().toUpperCase() : fb;
+
+  return {
+    storeNameEn: pickStr(src.storeNameEn, fallback?.storeName || base.storeNameEn, 80),
+    storeNameBn: pickStr(src.storeNameBn, base.storeNameBn, 80),
+    shortName: pickStr(src.shortName, fallback?.storeName || base.shortName, 40),
+    taglineEn: pickStr(src.taglineEn, fallback?.storeTaglineEn || base.taglineEn, 160),
+    taglineBn: pickStr(src.taglineBn, fallback?.storeTaglineBn || base.taglineBn, 160),
+    primaryLogoUrl: sanitizeBrandAssetUrl(src.primaryLogoUrl ?? base.primaryLogoUrl),
+    primaryLogoMediaId: pickOptStr(src.primaryLogoMediaId, base.primaryLogoMediaId, 80),
+    darkLogoUrl: sanitizeBrandAssetUrl(src.darkLogoUrl ?? base.darkLogoUrl),
+    darkLogoMediaId: pickOptStr(src.darkLogoMediaId, base.darkLogoMediaId, 80),
+    compactLogoUrl: sanitizeBrandAssetUrl(src.compactLogoUrl ?? base.compactLogoUrl),
+    compactLogoMediaId: pickOptStr(src.compactLogoMediaId, base.compactLogoMediaId, 80),
+    faviconUrl: sanitizeBrandAssetUrl(src.faviconUrl ?? base.faviconUrl),
+    faviconMediaId: pickOptStr(src.faviconMediaId, base.faviconMediaId, 80),
+    pwaIconUrl: sanitizeBrandAssetUrl(src.pwaIconUrl ?? base.pwaIconUrl),
+    pwaIconMediaId: pickOptStr(src.pwaIconMediaId, base.pwaIconMediaId, 80),
+    socialShareImageUrl: sanitizeBrandAssetUrl(src.socialShareImageUrl ?? base.socialShareImageUrl),
+    socialShareImageMediaId: pickOptStr(src.socialShareImageMediaId, base.socialShareImageMediaId, 80),
+    primaryColor: pickHex(src.primaryColor, base.primaryColor),
+    accentColor: pickHex(src.accentColor, base.accentColor),
+    backgroundColor: pickHex(src.backgroundColor, base.backgroundColor),
+    surfaceColor: pickHex(src.surfaceColor, base.surfaceColor),
+    inkColor: pickHex(src.inkColor, base.inkColor),
+    fontPreset: validPreset,
+    legalBusinessName: pickOptStr(src.legalBusinessName, base.legalBusinessName, 120),
+    tradeLicenseNo: pickOptStr(src.tradeLicenseNo, base.tradeLicenseNo, 80),
+    binVatNumber: pickOptStr(src.binVatNumber, base.binVatNumber, 80),
+    invoiceHeaderNote: pickOptStr(src.invoiceHeaderNote, base.invoiceHeaderNote, 200),
+    invoiceFooterNote: pickOptStr(src.invoiceFooterNote, base.invoiceFooterNote, 280),
+    supportPhone: pickStr(src.supportPhone, fallback?.supportPhone || base.supportPhone, 40),
+    supportEmail: pickStr(src.supportEmail, fallback?.supportEmail || base.supportEmail, 120),
+    whatsappNumber: pickOptStr(src.whatsappNumber, base.whatsappNumber, 40),
+    businessAddressEn: pickStr(src.businessAddressEn, fallback?.businessAddress || base.businessAddressEn, 240),
+    businessAddressBn: pickStr(src.businessAddressBn, base.businessAddressBn, 240),
+    facebookUrl: sanitizeBrandSocialUrl(src.facebookUrl ?? base.facebookUrl),
+    instagramUrl: sanitizeBrandSocialUrl(src.instagramUrl ?? base.instagramUrl),
+    youtubeUrl: sanitizeBrandSocialUrl(src.youtubeUrl ?? base.youtubeUrl),
+    copyrightTextEn: pickStr(src.copyrightTextEn, base.copyrightTextEn, 160),
+    copyrightTextBn: pickStr(src.copyrightTextBn, base.copyrightTextBn, 160),
+    updatedAt: typeof src.updatedAt === 'string' && src.updatedAt ? src.updatedAt : base.updatedAt,
+  };
+}
+
 export interface SystemSettings {
   general: {
     storeName: string;
@@ -129,6 +390,7 @@ export interface SystemSettings {
     currencySymbol: '৳';
     defaultLanguage: 'bn' | 'en';
   };
+  branding?: BrandingSettings;
   localization: {
     enableBilingualToggle: boolean;
     timezone: string;
@@ -229,6 +491,7 @@ export function createDefaultSystemSettings(nowIso = new Date().toISOString()): 
       currencySymbol: '৳',
       defaultLanguage: 'bn',
     },
+    branding: createDefaultBrandingSettings(nowIso),
     localization: {
       enableBilingualToggle: true,
       timezone: 'Asia/Dhaka',

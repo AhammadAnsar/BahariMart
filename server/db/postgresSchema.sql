@@ -836,6 +836,19 @@ CREATE TABLE IF NOT EXISTS catalog_redirects (
   CHECK (source_path != target_path)
 );
 
+CREATE TABLE IF NOT EXISTS admin_profiles (
+  actor_type TEXT NOT NULL CHECK (actor_type IN ('ADMIN', 'STAFF')),
+  actor_id TEXT NOT NULL,
+  display_name TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
+  phone TEXT NOT NULL DEFAULT '',
+  avatar_url TEXT NOT NULL DEFAULT '',
+  avatar_media_id TEXT NOT NULL DEFAULT '',
+  locale TEXT NOT NULL DEFAULT 'bn' CHECK (locale IN ('bn', 'en')),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (actor_type, actor_id)
+);
+
 -- Production indexes for 100k+ SKU catalog & high-throughput checkout/ledger queries
 CREATE INDEX IF NOT EXISTS idx_pg_products_active_rank ON products (active, featured_rank);
 CREATE INDEX IF NOT EXISTS idx_pg_products_seller ON products (seller_id);
@@ -860,5 +873,6 @@ CREATE INDEX IF NOT EXISTS idx_pg_seller_offers_seller ON seller_offers (seller_
 CREATE INDEX IF NOT EXISTS idx_pg_promo_rules_status ON promotion_rules (status, priority);
 CREATE INDEX IF NOT EXISTS idx_pg_seo_meta_entity ON seo_metadata (entity_type, entity_id);
 CREATE INDEX IF NOT EXISTS idx_pg_catalog_redirects_src ON catalog_redirects (source_path, active);
+CREATE INDEX IF NOT EXISTS idx_pg_admin_profiles_media ON admin_profiles (avatar_media_id);
 
 COMMIT;

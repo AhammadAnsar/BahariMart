@@ -39,6 +39,49 @@ export function AdminSettingsView({
     () => overview.systemSettings ?? createDefaultSystemSettings()
   );
   const [helpQuery, setHelpQuery] = useState('');
+  const [consolidationReport, setConsolidationReport] = useState<{
+    dryRun: boolean;
+    summary: {
+      attributes: {
+        legacyTotal: number;
+        migrated: number;
+        valuesMigrated: number;
+        alreadyCanonical: number;
+      };
+      promotions: {
+        legacyTotal: number;
+        migrated: number;
+        alreadyCanonical: number;
+      };
+      redirects: {
+        legacyTotal: number;
+        migrated: number;
+        alreadyCanonical: number;
+      };
+    };
+    executedAt: string;
+  } | null>(null);
+
+  const handleConsolidation = async (dryRun: boolean) => {
+    setBusyId(dryRun ? 'consolidation-dry' : 'consolidation-commit');
+    try {
+      const res = await api.runConsolidationMigration(dryRun);
+      setConsolidationReport(res);
+      onNotice(
+        dryRun
+          ? `Consolidation dry-run complete: ${res.summary.attributes.migrated} attributes, ${res.summary.promotions.migrated} promotions, and ${res.summary.redirects.migrated} redirects queued.`
+          : `Consolidation migration committed: ${res.summary.attributes.migrated} attributes, ${res.summary.promotions.migrated} promotions, and ${res.summary.redirects.migrated} redirects normalized.`
+      );
+      if (!dryRun) {
+        await onRefresh();
+        onStudioPublished?.();
+      }
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Consolidation migration failed');
+    } finally {
+      setBusyId(null);
+    }
+  };
 
   useEffect(() => {
     if (overview.systemSettings) {
@@ -468,6 +511,50 @@ export function AdminSettingsView({
             >
               Open WP / Woo Importer Workspace
             </button>
+          </section>
+
+          <section className="lg:col-span-2 bg-white border border-[#E6EAF2] rounded-md p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-[#0F172A]">
+                  Legacy-to-Canonical Data Consolidation (Idempotent)
+                </h2>
+                <p className="text-xs text-[#64748B] mt-0.5 leading-relaxed">
+                  Normalize legacy attributes into canonical PIM attributes, verify multi-variant products, sync canonical Business Branding, and audit media references without losing existing slugs or order records.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyId === 'consolidation-dry' || busyId === 'consolidation-commit'}
+                  onClick={() => void handleConsolidation(true)}
+                  className="h-9 px-3.5 bg-white hover:bg-[#F8FAFC] border border-[#CBD5E1] text-[#334155] rounded text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {busyId === 'consolidation-dry' ? 'Checking...' : 'Preview Dry Run'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === 'consolidation-dry' || busyId === 'consolidation-commit'}
+                  onClick={() => void handleConsolidation(false)}
+                  className="h-9 px-4 bg-[#14532D] hover:bg-[#0F3F22] text-white rounded text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  {busyId === 'consolidation-commit' ? 'Migrating...' : 'Run Idempotent Consolidation'}
+                </button>
+              </div>
+            </div>
+
+            {consolidationReport && (
+              <div className="p-3.5 bg-[#FAFAF8] border border-[#E5E4DF] rounded-md text-xs space-y-1.5">
+                <p className="font-semibold text-[#0F172A]">
+                  {consolidationReport.dryRun ? 'Dry-Run Parity Report' : 'Committed Consolidation Summary'}
+                </p>
+                <p className="font-mono-tabular text-[#475569]">
+                  Attributes: {consolidationReport.summary.attributes.migrated} migrated ({consolidationReport.summary.attributes.alreadyCanonical} already canonical) ·
+                  Promotions: {consolidationReport.summary.promotions.migrated} migrated ({consolidationReport.summary.promotions.alreadyCanonical} already canonical) ·
+                  Redirects: {consolidationReport.summary.redirects.migrated} migrated ({consolidationReport.summary.redirects.alreadyCanonical} already canonical)
+                </p>
+              </div>
+            )}
           </section>
         </div>
       )}

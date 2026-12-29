@@ -226,6 +226,18 @@ export interface AccountSecurityRow {
   updatedAt: string;
 }
 
+export interface AdminProfileRow {
+  actorType: 'ADMIN' | 'STAFF';
+  actorId: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  avatarUrl: string;
+  avatarMediaId: string;
+  locale: 'bn' | 'en';
+  updatedAt: string;
+}
+
 export interface AuthLockoutRow {
   identifier: string;
   failedAttempts: number;
@@ -1197,6 +1209,26 @@ const MIGRATIONS: Array<{ version: number; name: string; sql: string }> = [
       CREATE INDEX IF NOT EXISTS idx_promo_usages_promo_phone ON promotion_usages(promotion_id, customer_phone);
       CREATE INDEX IF NOT EXISTS idx_seo_meta_entity ON seo_metadata(entity_type, entity_id);
       CREATE INDEX IF NOT EXISTS idx_catalog_redirects_src ON catalog_redirects(source_path, active);
+    `,
+  },
+  {
+    version: 6,
+    name: 'v6_personal_profiles_and_branding_media',
+    sql: `
+      CREATE TABLE IF NOT EXISTS admin_profiles (
+        actor_type TEXT NOT NULL CHECK (actor_type IN ('ADMIN', 'STAFF')),
+        actor_id TEXT NOT NULL,
+        display_name TEXT NOT NULL DEFAULT '',
+        email TEXT NOT NULL DEFAULT '',
+        phone TEXT NOT NULL DEFAULT '',
+        avatar_url TEXT NOT NULL DEFAULT '',
+        avatar_media_id TEXT NOT NULL DEFAULT '',
+        locale TEXT NOT NULL DEFAULT 'bn' CHECK (locale IN ('bn', 'en')),
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (actor_type, actor_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_admin_profiles_media ON admin_profiles(avatar_media_id);
     `,
   },
 ];
@@ -3513,6 +3545,138 @@ export class SqlCommerceDatabase {
     this.db
       .prepare('UPDATE user_sessions SET revoked_at = ? WHERE jti = ? AND revoked_at IS NULL')
       .run(new Date().toISOString(), jti);
+  }
+
+  public listSessionsForActor(
+    actorType: UserSessionRow['actorType'],
+    actorId: string,
+    limit = 25
+  ): UserSessionRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM user_sessions
+         WHERE actor_type = ? AND actor_id = ?
+         ORDER BY created_at DESC
+         LIMIT ?`
+      )
+      .all(actorType, actorId, Math.max(1, Math.min(100, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      jti: String(r.jti),
+      actorType: String(r.actor_type) as UserSessionRow['actorType'],
+      actorId: String(r.actor_id),
+      mfaVerified: Number(r.mfa_verified ?? 0) === 1,
+      ip: r.ip ? String(r.ip) : null,
+      userAgent: r.user_agent ? String(r.user_agent) : null,
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null,
+      expiresAt: String(r.expires_at),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  public revokeSessionForActor(
+    actorType: UserSessionRow['actorType'],
+    actorId: string,
+    jti: string
+  ): boolean {
+    const result = this.db
+      .prepare(
+        `UPDATE user_sessions
+         SET revoked_at = ?
+         WHERE jti = ? AND actor_type = ? AND actor_id = ? AND revoked_at IS NULL`
+      )
+      .run(new Date().toISOString(), jti, actorType, actorId);
+    return Number(result.changes || 0) > 0;
+  }
+
+  public revokeOtherSessionsForActor(
+    actorType: UserSessionRow['actorType'],
+    actorId: string,
+    keepJti?: string | null
+  ): number {
+    const now = new Date().toISOString();
+    if (keepJti) {
+      const result = this.db
+        .prepare(
+          `UPDATE user_sessions
+           SET revoked_at = ?
+           WHERE actor_type = ? AND actor_id = ? AND jti != ? AND revoked_at IS NULL`
+        )
+        .run(now, actorType, actorId, keepJti);
+      return Number(result.changes || 0);
+    }
+    const result = this.db
+      .prepare(
+        `UPDATE user_sessions
+         SET revoked_at = ?
+         WHERE actor_type = ? AND actor_id = ? AND revoked_at IS NULL`
+      )
+      .run(now, actorType, actorId);
+    return Number(result.changes || 0);
+  }
+
+  public getAdminProfile(actorType: 'ADMIN' | 'STAFF', actorId: string): AdminProfileRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM admin_profiles WHERE actor_type = ? AND actor_id = ? LIMIT 1')
+      .get(actorType, actorId) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      actorType: String(r.actor_type) as 'ADMIN' | 'STAFF',
+      actorId: String(r.actor_id),
+      displayName: String(r.display_name || ''),
+      email: String(r.email || ''),
+      phone: String(r.phone || ''),
+      avatarUrl: String(r.avatar_url || ''),
+      avatarMediaId: String(r.avatar_media_id || ''),
+      locale: String(r.locale) === 'en' ? 'en' : 'bn',
+      updatedAt: String(r.updated_at || ''),
+    };
+  }
+
+  public upsertAdminProfile(row: AdminProfileRow): AdminProfileRow {
+    this.db
+      .prepare(
+        `INSERT INTO admin_profiles (
+          actor_type, actor_id, display_name, email, phone,
+          avatar_url, avatar_media_id, locale, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(actor_type, actor_id) DO UPDATE SET
+          display_name = excluded.display_name,
+          email = excluded.email,
+          phone = excluded.phone,
+          avatar_url = excluded.avatar_url,
+          avatar_media_id = excluded.avatar_media_id,
+          locale = excluded.locale,
+          updated_at = excluded.updated_at`
+      )
+      .run(
+        row.actorType,
+        row.actorId,
+        row.displayName,
+        row.email,
+        row.phone,
+        row.avatarUrl,
+        row.avatarMediaId,
+        row.locale,
+        row.updatedAt
+      );
+    return row;
+  }
+
+  public listAdminProfiles(): AdminProfileRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM admin_profiles ORDER BY updated_at DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      actorType: String(r.actor_type) as 'ADMIN' | 'STAFF',
+      actorId: String(r.actor_id),
+      displayName: String(r.display_name || ''),
+      email: String(r.email || ''),
+      phone: String(r.phone || ''),
+      avatarUrl: String(r.avatar_url || ''),
+      avatarMediaId: String(r.avatar_media_id || ''),
+      locale: String(r.locale) === 'en' ? 'en' : 'bn',
+      updatedAt: String(r.updated_at || ''),
+    }));
   }
 
   public upsertSettlementApproval(row: SettlementApprovalRow): void {

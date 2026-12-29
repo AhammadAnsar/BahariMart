@@ -32,6 +32,7 @@ import {
 } from '../shared/localeFormat';
 import { api, type PublicStudioPayload } from '../lib/api';
 import { AppLink } from './AppLink';
+import { BrandLogo } from './BrandIdentity';
 import { DELIVERY_DIVISIONS, useDeliveryLocation } from './DeliveryLocationContext';
 import type { CategorySummary } from './StorefrontSubnav';
 
@@ -195,14 +196,20 @@ export function Header({
   const bannerText = rawBannerText ? localizeTextPreservingCodes(rawBannerText, lang) : '';
   const stickyHeader = publicStudio?.studio?.header?.sticky !== false;
   const showLanguageToggle = publicStudio?.studio?.header?.showLanguageToggle !== false;
-  const hotlinePhone = (publicStudio?.studio?.footer?.supportPhone || '').trim();
+  const hotlinePhone = (
+    publicStudio?.branding?.supportPhone ||
+    publicStudio?.studio?.footer?.supportPhone ||
+    publicStudio?.general?.supportPhone ||
+    ''
+  ).trim();
   const hotlineDisplay = hotlinePhone ? localizeDigits(hotlinePhone, lang) : '';
 
   const brandDisplay =
-    !publicStudio?.general?.storeName ||
-    publicStudio.general.storeName.trim().toLowerCase() === 'baharimart'
-      ? localizeBrandName(lang)
-      : localizeDigits(publicStudio.general.storeName, lang);
+    lang === 'bn'
+      ? publicStudio?.branding?.storeNameBn || localizeBrandName('bn')
+      : publicStudio?.branding?.storeNameEn ||
+        publicStudio?.general?.storeName ||
+        localizeBrandName('en');
 
   const handleNav = (target: AppRoute) => {
     setDrawerOpen(false);
@@ -495,30 +502,14 @@ export function Header({
               onNavigate={handleNav}
               className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 group focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#14532D] rounded-lg"
             >
-              <span className="w-9 h-9 rounded-lg bg-[#14532D] text-white flex items-center justify-center shadow-xs group-hover:bg-[#0F3F22] transition-colors">
-                <svg viewBox="0 0 24 24" className="w-5 h-5" fill="none" aria-hidden="true">
-                  <path
-                    d="M6 8.5L7.2 5.5H16.8L18 8.5M4.5 8.5H19.5L18.4 19.5H5.6L4.5 8.5Z"
-                    stroke="currentColor"
-                    strokeWidth="1.8"
-                    strokeLinejoin="round"
-                  />
-                  <path
-                    d="M9.5 11.5C9.5 13.4 10.6 14.8 12 14.8C13.4 14.8 14.5 13.4 14.5 11.5"
-                    stroke="#FDE68A"
-                    strokeWidth="1.8"
-                    strokeLinecap="round"
-                  />
-                </svg>
-              </span>
-              <span className="flex flex-col leading-none">
-                <span className="font-editorial text-lg sm:text-[21px] font-extrabold tracking-tight text-[#18181B]">
-                  {brandDisplay}
-                </span>
-                <span className="hidden sm:block text-[10px] font-semibold tracking-wider uppercase text-[#14532D] mt-0.5">
-                  {lang === 'bn' ? 'বিশ্বস্ত মার্কেটপ্লেস' : 'Bangladesh Marketplace'}
-                </span>
-              </span>
+              <BrandLogo
+                branding={publicStudio?.branding}
+                lang={lang}
+                variant="light"
+                size="md"
+                showTagline
+              />
+              <span className="sr-only">{brandDisplay}</span>
             </AppLink>
           </div>
 

@@ -16,23 +16,84 @@ export function hasPrototypePollutionKeys(value: unknown, depth = 0): boolean {
   return false;
 }
 
+const hexColorSchema = z.string().trim().regex(/^#[0-9A-Fa-f]{6}$/, 'Must be a valid 6-digit hex color');
+
+export const brandingUpdateSchema = z
+  .object({
+    storeNameEn: z.string().trim().min(1).max(80).optional(),
+    storeNameBn: z.string().trim().min(1).max(80).optional(),
+    shortName: z.string().trim().min(1).max(40).optional(),
+    taglineEn: z.string().trim().max(160).optional(),
+    taglineBn: z.string().trim().max(160).optional(),
+    primaryLogoUrl: z.string().trim().max(500).optional(),
+    primaryLogoMediaId: z.string().trim().max(80).optional(),
+    darkLogoUrl: z.string().trim().max(500).optional(),
+    darkLogoMediaId: z.string().trim().max(80).optional(),
+    compactLogoUrl: z.string().trim().max(500).optional(),
+    compactLogoMediaId: z.string().trim().max(80).optional(),
+    faviconUrl: z.string().trim().max(500).optional(),
+    faviconMediaId: z.string().trim().max(80).optional(),
+    pwaIconUrl: z.string().trim().max(500).optional(),
+    pwaIconMediaId: z.string().trim().max(80).optional(),
+    socialShareImageUrl: z.string().trim().max(500).optional(),
+    socialShareImageMediaId: z.string().trim().max(80).optional(),
+    primaryColor: hexColorSchema.optional(),
+    accentColor: hexColorSchema.optional(),
+    backgroundColor: hexColorSchema.optional(),
+    surfaceColor: hexColorSchema.optional(),
+    inkColor: hexColorSchema.optional(),
+    fontPreset: z.enum(['editorial-forest', 'modern-sans', 'classic-bangla']).optional(),
+    legalBusinessName: z.string().trim().max(120).optional(),
+    tradeLicenseNo: z.string().trim().max(80).optional(),
+    binVatNumber: z.string().trim().max(80).optional(),
+    invoiceHeaderNote: z.string().trim().max(200).optional(),
+    invoiceFooterNote: z.string().trim().max(280).optional(),
+    supportPhone: z.string().trim().min(6).max(40).optional(),
+    supportEmail: z.string().trim().email().max(120).optional(),
+    whatsappNumber: z.string().trim().max(40).optional(),
+    businessAddressEn: z.string().trim().max(240).optional(),
+    businessAddressBn: z.string().trim().max(240).optional(),
+    facebookUrl: z.string().trim().max(300).optional(),
+    instagramUrl: z.string().trim().max(300).optional(),
+    youtubeUrl: z.string().trim().max(300).optional(),
+    copyrightTextEn: z.string().trim().max(160).optional(),
+    copyrightTextBn: z.string().trim().max(160).optional(),
+  })
+  .strict();
+
+export const personalProfileUpdateSchema = z
+  .object({
+    displayName: z.string().trim().min(2).max(80).optional(),
+    email: z.string().trim().email().max(140).optional(),
+    phone: z.string().trim().max(32).optional(),
+    locale: z.enum(['bn', 'en']).optional(),
+  })
+  .strict();
+
 export const systemSettingsUpdateSchema = z
   .object({
     general: z
       .object({
+        storeName: z.string().trim().min(1).max(120).optional(),
         storeNameEn: z.string().trim().min(1).max(120).optional(),
         storeNameBn: z.string().trim().min(1).max(120).optional(),
+        storeTaglineEn: z.string().trim().max(240).optional(),
+        storeTaglineBn: z.string().trim().max(240).optional(),
         taglineEn: z.string().trim().max(240).optional(),
         taglineBn: z.string().trim().max(240).optional(),
         supportEmail: z.string().trim().email().max(160).optional(),
         supportPhone: z.string().trim().min(6).max(32).optional(),
+        businessAddress: z.string().trim().max(300).optional(),
         addressEn: z.string().trim().max(300).optional(),
         addressBn: z.string().trim().max(300).optional(),
         timezone: z.string().trim().max(64).optional(),
         currencyCode: z.enum(['BDT']).optional(),
+        currencySymbol: z.enum(['৳']).optional(),
+        defaultLanguage: z.enum(['bn', 'en']).optional(),
       })
       .strict()
       .optional(),
+    branding: brandingUpdateSchema.optional(),
     localization: z
       .object({
         defaultLanguage: z.enum(['bn', 'en']).optional(),
@@ -56,8 +117,18 @@ export const systemSettingsUpdateSchema = z
     maintenance: z
       .object({
         enabled: z.boolean().optional(),
+        titleEn: z.string().trim().max(160).optional(),
+        titleBn: z.string().trim().max(160).optional(),
         messageEn: z.string().trim().max(400).optional(),
         messageBn: z.string().trim().max(400).optional(),
+        allowAdminBypass: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    performance: z
+      .object({
+        catalogCacheMaxEntries: z.number().int().min(50).max(5000).optional(),
+        enableCompressionHeaders: z.boolean().optional(),
       })
       .strict()
       .optional(),

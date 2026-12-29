@@ -74,3 +74,14 @@ When touching database schemas, backup scripts, or migrations, also run:
 - PostgreSQL preflight check (`npx tsx scripts/migrate-sqlite-to-postgres.ts --sqlite <db> --dry-run`).
 
 Never claim `READY FOR PRODUCTION` unless external merchant credentials, hosted PostgreSQL/Redis infrastructure, off-site backups, branch protection, and Bangladesh legal/tax counsel sign-off are verified.
+
+---
+
+## 6. Unified Consolidation & Single-Authority Guardrails
+
+1. **One Feature -> One Canonical Manager**: Never reintroduce duplicate product editors, duplicate navigation trees, or conflicting settings authorities. Admin product create/edit MUST route through `UnifiedProductEditor.tsx` and `PUT /api/v1/admin/products/:productId` MUST preserve all variant IDs, SKUs, and `reservedStock` (blocking deletion of variants with `reservedStock > 0`).
+2. **Nine-Destination Navigation & Legacy Aliases**: Admin navigation MUST remain organized under the 9 canonical destinations in `src/shared/adminNavigation.ts` with permission-aware filtering and safe route aliases for legacy `/wp-admin/*` URLs.
+3. **Centralized Business Branding Authority**: Store logos, favicon, PWA icon, palette, font preset, and legal/invoice identity MUST be edited through `Settings -> Business & Branding` (`/api/v1/admin/branding`) and propagated via `BrandLogo`, `applyBrandingToDocument`, `/api/v1/public/studio`, `/manifest.webmanifest`, and `server/seo/ssrHtml.ts`. SVG brand/avatar uploads remain blocked.
+4. **Principal-Scoped Personal Profiles & Sessions**: Admin/staff profile, avatar, password, and session revocation endpoints (`/api/v1/admin/me/*`) MUST bind strictly to the authenticated principal (`actorId` + `actorRole`), enforce current-password reauthentication on password changes, strip role/permission self-escalation fields, and prevent cross-actor session revocation.
+5. **Central Media Reference Protection**: `DELETE /api/v1/admin/media/:id` MUST inspect live references across products, categories, brands, branding slots, and `admin_profiles` avatars via `findMediaAssetReferences`, returning HTTP `409 Conflict` with reference details when the asset is in use.
+

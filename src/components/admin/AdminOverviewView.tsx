@@ -32,6 +32,7 @@ interface AdminOverviewViewProps {
   onInspectProduct: (title: string) => void;
   onOpenTab: (tab: AdminTabRoute) => void;
   onOpenIncompleteCheckouts?: () => void;
+  onOpenReturns?: () => void;
   onOrderCreated: (orderNumber: string) => Promise<void>;
 }
 
@@ -66,6 +67,7 @@ export function AdminOverviewView({
   onInspectProduct,
   onOpenTab,
   onOpenIncompleteCheckouts,
+  onOpenReturns,
   onOrderCreated,
 }: AdminOverviewViewProps) {
   const [timeframe, setTimeframe] = useState<DashboardTimeframe>('all');
@@ -105,6 +107,26 @@ export function AdminOverviewView({
       return orderSubs.some((s) => s.status === 'PENDING');
     }).length;
 
+    const pendingShipments = subs.filter(
+      (s) => s.status === 'CONFIRMED' || s.status === 'PACKED'
+    ).length;
+
+    const pendingSellers = (overview.sellers || []).filter(
+      (s) => !s.verified || s.status === 'PENDING'
+    ).length;
+
+    const unresolvedReturns = (overview.returns || []).filter(
+      (r) => r.status === 'PENDING'
+    ).length;
+
+    const pendingSettlements = (overview.settlements || []).filter(
+      (s) => s.status === 'REQUESTED'
+    ).length;
+
+    const pendingReviewsAndSupport =
+      (overview.reviews || []).filter((r) => r.status === 'PENDING').length +
+      (overview.formSubmissions || []).filter((f) => f.status === 'NEW').length;
+
     return {
       delivered,
       inTransit,
@@ -116,6 +138,11 @@ export function AdminOverviewView({
       lowStockProducts,
       activeIncomplete,
       pendingConfirmCalls,
+      pendingShipments,
+      pendingSellers,
+      unresolvedReturns,
+      pendingSettlements,
+      pendingReviewsAndSupport,
     };
   }, [overview, analytics.totals.grossRevenueBdt]);
 
@@ -428,29 +455,157 @@ export function AdminOverviewView({
         </article>
       </section>
 
+      {/* Unified Action Inbox — Live Operational Queues */}
+      <section
+        aria-label="Action Inbox"
+        data-testid="admin-action-inbox"
+        className="bg-white border border-[#E5E4DF] rounded-xl p-4 sm:p-5 space-y-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[14px] font-semibold text-[#0F172A]">Action Inbox</h2>
+            <p className="text-[11.5px] text-[#64748B]">
+              Real-time operational queues across orders, inventory, sellers, returns, finance, and customer support
+            </p>
+          </div>
+          <span className="text-[11px] font-mono-tabular font-semibold text-[#14532D] bg-[#ECFDF5] border border-[#BBF7D0] px-2.5 py-1 rounded-md">
+            {(
+              glanceStats.pendingConfirmCalls +
+              glanceStats.pendingShipments +
+              glanceStats.lowStockProducts +
+              glanceStats.pendingSellers +
+              glanceStats.unresolvedReturns +
+              glanceStats.pendingSettlements +
+              glanceStats.activeIncomplete +
+              glanceStats.pendingReviewsAndSupport
+            ).toLocaleString('en-US')}{' '}
+            open items
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+          {(
+            [
+              {
+                id: 'confirmations',
+                label: 'Pending Confirmations',
+                hint: 'Orders awaiting call',
+                count: glanceStats.pendingConfirmCalls,
+                urgent: glanceStats.pendingConfirmCalls > 0,
+                onClick: () => onOpenTab('operations'),
+              },
+              {
+                id: 'shipments',
+                label: 'Ready to Ship',
+                hint: 'Courier dispatch queue',
+                count: glanceStats.pendingShipments,
+                urgent: glanceStats.pendingShipments > 0,
+                onClick: () => onOpenTab('couriers'),
+              },
+              {
+                id: 'low-stock',
+                label: 'Low-Stock Items',
+                hint: 'Stock <= 5 units',
+                count: glanceStats.lowStockProducts,
+                urgent: glanceStats.lowStockProducts > 0,
+                onClick: () => onOpenTab('products'),
+              },
+              {
+                id: 'sellers',
+                label: 'Seller Approvals',
+                hint: 'Onboarding & KYC',
+                count: glanceStats.pendingSellers,
+                urgent: glanceStats.pendingSellers > 0,
+                onClick: () => onOpenTab('vendors'),
+              },
+              {
+                id: 'returns',
+                label: 'Unresolved Returns',
+                hint: 'Refund & RMA queue',
+                count: glanceStats.unresolvedReturns,
+                urgent: glanceStats.unresolvedReturns > 0,
+                onClick: () => (onOpenReturns ? onOpenReturns() : onOpenTab('operations')),
+              },
+              {
+                id: 'settlements',
+                label: 'Settlement & Payouts',
+                hint: 'Finance review queue',
+                count: glanceStats.pendingSettlements,
+                urgent: glanceStats.pendingSettlements > 0,
+                onClick: () => onOpenTab('finance'),
+              },
+              {
+                id: 'incomplete',
+                label: 'Incomplete Checkouts',
+                hint: 'Abandoned cart leads',
+                count: glanceStats.activeIncomplete,
+                urgent: glanceStats.activeIncomplete > 0,
+                onClick: () =>
+                  onOpenIncompleteCheckouts ? onOpenIncompleteCheckouts() : onOpenTab('operations'),
+              },
+              {
+                id: 'support',
+                label: 'Reviews & Support',
+                hint: 'Moderation & enquiries',
+                count: glanceStats.pendingReviewsAndSupport,
+                urgent: glanceStats.pendingReviewsAndSupport > 0,
+                onClick: () => onOpenTab('reviews'),
+              },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              data-testid={`action-inbox-${item.id}`}
+              onClick={item.onClick}
+              className={`text-left px-3.5 py-3 rounded-lg border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                item.urgent
+                  ? 'bg-[#FAFAF8] border-[#E5E4DF] hover:border-[#14532D]'
+                  : 'bg-white border-[#ECEEE9] hover:border-[#CBD5E1]'
+              }`}
+            >
+              <div className="min-w-0">
+                <p className="text-[12.5px] font-semibold text-[#0F172A] truncate">{item.label}</p>
+                <p className="text-[11px] text-[#64748B] truncate mt-0.5">{item.hint}</p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span
+                  className={`font-mono-tabular text-[15px] font-bold ${
+                    item.urgent ? 'text-[#B45309]' : 'text-[#64748B]'
+                  }`}
+                >
+                  {item.count}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-[#94A3B8]" aria-hidden="true" />
+              </div>
+            </button>
+          ))}
+        </div>
+      </section>
+
       {/* Quick Workspace Actions Bar */}
       <section aria-label="Quick workspace actions" className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
         {(
           [
-            { tab: 'fraud-check' as AdminTabRoute, label: 'Fraud Shield', hint: 'COD Risk' },
             { tab: 'product-new' as AdminTabRoute, label: 'Add Product', hint: 'Catalog' },
             { tab: 'couriers' as AdminTabRoute, label: 'Send Parcels', hint: 'Logistics' },
+            { tab: 'fraud-check' as AdminTabRoute, label: 'Fraud Shield', hint: 'COD Risk' },
             { tab: 'finance' as AdminTabRoute, label: 'Finance & Tax', hint: 'Payments' },
-            { tab: 'studio' as AdminTabRoute, label: 'Studio Builder', hint: 'Storefront' },
-            { tab: 'analytics' as AdminTabRoute, label: 'Full Reports', hint: 'Analytics' },
+            { tab: 'studio' as AdminTabRoute, label: 'Studio Builder', hint: 'Website' },
+            { tab: 'branding' as AdminTabRoute, label: 'Branding', hint: 'Settings' },
           ] as const
         ).map((qa) => (
           <button
             key={qa.tab}
             type="button"
             onClick={() => onOpenTab(qa.tab)}
-            className="text-left px-3.5 py-2.5 bg-white border border-[#E3E6EE] hover:border-[#2D49CE] rounded-xl transition-colors cursor-pointer flex items-center justify-between gap-2"
+            className="text-left px-3.5 py-2.5 bg-white border border-[#E5E4DF] hover:border-[#14532D] rounded-lg transition-colors cursor-pointer flex items-center justify-between gap-2"
           >
             <div className="min-w-0">
-              <p className="text-[10.5px] font-medium text-[#636B7D] truncate">{qa.hint}</p>
-              <p className="text-[12.5px] font-semibold text-[#02061D] truncate">{qa.label}</p>
+              <p className="text-[10.5px] font-medium text-[#64748B] truncate">{qa.hint}</p>
+              <p className="text-[12.5px] font-semibold text-[#0F172A] truncate">{qa.label}</p>
             </div>
-            <ArrowRight className="w-3.5 h-3.5 text-[#8C93A6] shrink-0" aria-hidden="true" />
+            <ArrowRight className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" aria-hidden="true" />
           </button>
         ))}
       </section>

@@ -15,8 +15,10 @@ import {
 } from '../../src/shared/storefrontStudio';
 import { isSafeMediaUrl, normalizeSlug } from '../../src/shared/cms';
 import { sanitizeCustomCss } from '../../src/shared/seoAndMarketing';
+import { normalizeBrandingSettings } from '../../src/shared/contentAndSystem';
 import { validateRasterImageDataUrl } from '../security/mediaValidation';
 import { publicWriteRateLimiter, verifyTurnstileChallenge } from '../security/rateLimiters';
+import { findMediaAssetReferences } from './brandingAndProfileRoutes';
 
 export interface StudioContentDeps {
   store: CommerceStore;
@@ -55,6 +57,7 @@ export function registerStudioAndContentRoutes(router: Router, deps: StudioConte
         })),
       maintenance: db.systemSettings.maintenance,
       general: db.systemSettings.general,
+      branding: normalizeBrandingSettings(db.systemSettings.branding, db.systemSettings.general),
       localization: db.systemSettings.localization,
       seo: {
         googleSiteVerification: db.seoConfig.googleSiteVerification,
@@ -217,9 +220,24 @@ export function registerStudioAndContentRoutes(router: Router, deps: StudioConte
     }
   );
 
-  router.delete('/admin/media/:id', requirePermission('content.manage'), (req, res) => {
+  router.delete('/admin/media/:id', requirePermission('content.manage'), (req: AuthenticatedRequest, res: Response) => {
     res.setHeader('Cache-Control', 'no-store');
     const { id } = req.params;
+    const existing = store.snapshot().mediaLibrary.find((m) => m.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'Media asset not found' });
+      return;
+    }
+
+    const references = findMediaAssetReferences(store, existing.id, existing.url);
+    if (references.length > 0) {
+      res.status(409).json({
+        error: `Cannot delete media "${existing.filename}" because it is currently referenced by ${references.length} item(s). Replace or detach it first.`,
+        references,
+      });
+      return;
+    }
+
     const removed = store.mutate((draft) => {
       const idx = draft.mediaLibrary.findIndex((m) => m.id === id);
       if (idx === -1) return null;

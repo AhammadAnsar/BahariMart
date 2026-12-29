@@ -1,7 +1,11 @@
 import type {
+  ActivityLogRecord,
   AdCampaignRecord,
   AdminOverviewPayload,
+  AdminPrincipalProfile,
+  AdminSessionView,
   AttributeRecord,
+  BrandingSettings,
   BrandRecord,
   CategoryRecord,
   CheckoutQuoteResult,
@@ -1438,6 +1442,7 @@ export const api = {
       }>;
       maintenance: SystemSettings['maintenance'];
       general: SystemSettings['general'];
+      branding?: BrandingSettings;
       localization: SystemSettings['localization'];
       seo: {
         googleSiteVerification: string;
@@ -2468,6 +2473,144 @@ export const api = {
 
   getAgentCommerceManifest() {
     return requestJson<Record<string, unknown>>('/api/v1/agent-commerce/manifest.json');
+  },
+
+  // Centralized Business & Branding Authority
+  getAdminBranding() {
+    return requestJson<{ branding: BrandingSettings }>(
+      '/api/v1/admin/branding',
+      {},
+      adminBearerToken
+    );
+  },
+
+  updateAdminBranding(payload: Partial<BrandingSettings>) {
+    return requestJson<{ branding: BrandingSettings }>(
+      '/api/v1/admin/branding',
+      { method: 'PUT', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  resetAdminBranding() {
+    return requestJson<{ branding: BrandingSettings }>(
+      '/api/v1/admin/branding/reset',
+      { method: 'POST', body: JSON.stringify({}) },
+      adminBearerToken
+    );
+  },
+
+  // Personal Profile, Avatar, Password & Active Sessions
+  getAdminMeProfile() {
+    return requestJson<{
+      profile: AdminPrincipalProfile;
+      sessions: AdminSessionView[];
+      securityHistory: ActivityLogRecord[];
+    }>('/api/v1/admin/me/profile', {}, adminBearerToken);
+  },
+
+  updateAdminMeProfile(payload: {
+    displayName?: string;
+    email?: string;
+    phone?: string;
+    locale?: 'bn' | 'en';
+  }) {
+    return requestJson<{ profile: AdminPrincipalProfile }>(
+      '/api/v1/admin/me/profile',
+      { method: 'PUT', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  uploadAdminMeAvatar(payload: { dataBase64: string; filename?: string }) {
+    return requestJson<{ profile: AdminPrincipalProfile; mediaAsset: MediaAssetRecord }>(
+      '/api/v1/admin/me/avatar',
+      { method: 'POST', body: JSON.stringify(payload) },
+      adminBearerToken
+    );
+  },
+
+  deleteAdminMeAvatar() {
+    return requestJson<{ profile: AdminPrincipalProfile }>(
+      '/api/v1/admin/me/avatar',
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  changeAdminMePassword(currentPassword: string, newPassword: string) {
+    return requestJson<{ ok: boolean; revokedOtherSessions: number }>(
+      '/api/v1/admin/me/password',
+      { method: 'POST', body: JSON.stringify({ currentPassword, newPassword }) },
+      adminBearerToken
+    );
+  },
+
+  revokeAdminMeSession(jti: string) {
+    return requestJson<{ ok: boolean; jti: string }>(
+      `/api/v1/admin/me/sessions/${encodeURIComponent(jti)}`,
+      { method: 'DELETE' },
+      adminBearerToken
+    );
+  },
+
+  // Server-backed Global Admin Search (full DB beyond page 1)
+  searchAdmin(q: string, limit = 8) {
+    const qs = new URLSearchParams({ q, limit: String(limit) });
+    return requestJson<{
+      products: Array<{
+        id: string;
+        slug: string;
+        titleEn: string;
+        titleBn: string;
+        productType: string;
+        active: boolean;
+        priceBdt: number;
+        sku: string;
+        imageUrl: string | null;
+      }>;
+      orders: Array<{
+        id: string;
+        orderNumber: string;
+        customerName: string;
+        phone: string;
+        status: string;
+        totalPayableBdt: number;
+        createdAt: string;
+      }>;
+      customers: Array<{
+        id: string;
+        name: string;
+        phone: string;
+        email: string;
+        totalOrders: number;
+        totalSpentBdt: number;
+      }>;
+      sellers: Array<{
+        id: string;
+        storeName: string;
+        slug: string;
+        status: string;
+        verified: boolean;
+      }>;
+    }>(`/api/v1/admin/search?${qs.toString()}`, {}, adminBearerToken);
+  },
+
+  // Idempotent Legacy-to-Canonical Consolidation Migration
+  runConsolidationMigration(dryRun = false) {
+    return requestJson<{
+      dryRun: boolean;
+      summary: {
+        attributes: { legacyTotal: number; migrated: number; valuesMigrated: number; alreadyCanonical: number };
+        promotions: { legacyTotal: number; migrated: number; alreadyCanonical: number };
+        redirects: { legacyTotal: number; migrated: number; alreadyCanonical: number };
+      };
+      executedAt: string;
+    }>(
+      '/api/v1/admin/consolidation/migrate',
+      { method: 'POST', body: JSON.stringify({ dryRun }) },
+      adminBearerToken
+    );
   },
 };
 

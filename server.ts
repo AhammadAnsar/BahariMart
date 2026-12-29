@@ -32,6 +32,7 @@ import { ensureRuntimeProductionSecrets } from './server/security/crypto';
 import { globalApiRateLimiter } from './server/security/rateLimiters';
 import { securityLogger } from './server/security/logger';
 import { injectSsrMetadataIntoHtml, resolveSsrRouteMetadata } from './server/seo/ssrHtml';
+import { normalizeBrandingSettings } from './src/shared/contentAndSystem';
 
 function resolveAllowedOrigins(isProd: boolean): Set<string> {
   const allowed = new Set<string>();
@@ -92,6 +93,7 @@ export function resolveWritableStorageDir(isProd = process.env.NODE_ENV === 'pro
 
 const LARGE_BODY_ROUTE_PATTERNS = [
   /^\/api\/v1\/admin\/media(?:\/|$)/,
+  /^\/api\/v1\/admin\/me\/avatar(?:\/|$)/,
   /^\/api\/v1\/admin\/backup\/restore(?:\/|$)/,
   /^\/api\/v1\/admin\/import\/woocommerce(?:\/|$)/,
   /^\/api\/v1\/admin\/import\/wordpress-xml(?:\/|$)/,
@@ -328,6 +330,31 @@ async function bootstrap() {
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
     res.send(generateLlmsTxt(baseUrl, db.products, db.posts, db.pages, db.seoConfig, db.sellers));
+  });
+
+  // Dynamic Web App Manifest derived from canonical Business & Branding settings
+  app.get('/manifest.webmanifest', (_req, res) => {
+    const db = store.snapshot();
+    const branding = normalizeBrandingSettings(db.systemSettings.branding, db.systemSettings.general);
+    const icons: Array<{ src: string; sizes: string; type: string }> = [];
+    if (branding.pwaIconUrl) {
+      icons.push({ src: branding.pwaIconUrl, sizes: '512x512', type: 'image/png' });
+    }
+    if (branding.faviconUrl) {
+      icons.push({ src: branding.faviconUrl, sizes: '192x192', type: 'image/png' });
+    }
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.json({
+      name: branding.storeNameEn,
+      short_name: branding.shortName || branding.storeNameEn,
+      description: branding.taglineEn,
+      start_url: '/',
+      display: 'standalone',
+      background_color: branding.backgroundColor,
+      theme_color: branding.primaryColor,
+      icons,
+    });
   });
 
   // Live 301/302 Public URL Redirection Middleware with buffered hit counting (HIGH-11 / E09)

@@ -117,6 +117,11 @@ import { registerMarketingAndSeoRoutes } from './marketingAndSeoRoutes';
 import { registerSystemAndAccessRoutes } from './systemAndAccessRoutes';
 import { registerFraudAndCheckoutRoutes } from './fraudAndCheckoutRoutes';
 import { registerPimRoutes } from './pimRoutes';
+import {
+  buildAdminPrincipalProfile,
+  registerBrandingAndProfileRoutes,
+} from './brandingAndProfileRoutes';
+import { normalizeBrandingSettings } from '../../src/shared/contentAndSystem';
 import { PimRepository } from '../db/pimRepository';
 import {
   calculatePromotionsForCart,
@@ -4256,7 +4261,14 @@ export function createApiRouter(deps: ApiDependencies): Router {
       webhooks: canIntegrations ? db.webhooks : [],
       customCode: canSystem ? db.customCode : null,
       licenseKeys: canIntegrations || canCommerce ? db.licenseKeys : [],
-      systemSettings: canSystem ? db.systemSettings : null,
+      systemSettings: canSystem
+        ? {
+            ...db.systemSettings,
+            branding: normalizeBrandingSettings(db.systemSettings.branding, db.systemSettings.general),
+          }
+        : null,
+      branding: normalizeBrandingSettings(db.systemSettings.branding, db.systemSettings.general),
+      currentPrincipal: buildAdminPrincipalProfile(store, req),
       jobs: canSystem ? db.jobs : [],
       cacheStats: canSystem ? cache.stats() : null,
       incompleteCheckouts: canCommerce ? db.incompleteCheckouts : [],
@@ -5116,6 +5128,15 @@ export function createApiRouter(deps: ApiDependencies): Router {
   registerSystemAndAccessRoutes(router, { store, cache, requirePermission, requireSuperAdmin, recordActivity });
   registerFraudAndCheckoutRoutes(router, { store, requirePermission, recordActivity });
   registerPimRoutes(router, { store, cache, requireRole, requirePermission, recordActivity });
+  registerBrandingAndProfileRoutes(router, {
+    store,
+    storage,
+    cache,
+    pim,
+    requireRole,
+    requirePermission,
+    recordActivity,
+  });
 
   return router;
 }

@@ -42,6 +42,7 @@ import { DeliveryLocationProvider } from './components/DeliveryLocationContext';
 import { WishlistProvider, useWishlist } from './components/WishlistContext';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
+import { BrandLogo, applyBrandingToDocument } from './components/BrandIdentity';
 
 // E01 / E04: Route-level code splitting keeps storefront entry lean (<200 KB gzip)
 // and isolates heavy admin/seller/checkout/geo modules and admin assets.
@@ -295,8 +296,11 @@ function AppShell() {
     saveStoredCartEntries(cart);
   }, [cart]);
 
-  // Inject sanitized Custom CSS, Search Console meta tags, canonical link, and JSON-LD Schema
+  // Inject sanitized Custom CSS, Search Console meta tags, canonical link, branding theme, and JSON-LD Schema
   useEffect(() => {
+    if (publicStudio?.branding) {
+      applyBrandingToDocument(publicStudio.branding);
+    }
     const css = publicStudio?.customCss || '';
     let styleEl = document.getElementById('baharimart-custom-css') as HTMLStyleElement | null;
     if (css) {
@@ -861,31 +865,37 @@ function AppShell() {
             <AppLink
               to={{ kind: 'home' }}
               onNavigate={navigate}
-              className="font-editorial text-xl font-bold tracking-tight text-zinc-900 inline-block"
+              className="inline-block"
             >
-              {lang === 'bn'
-                ? publicStudio?.general?.storeName &&
-                  publicStudio.general.storeName.toLowerCase() !== 'baharimart'
-                  ? localizeDigits(publicStudio.general.storeName, 'bn')
-                  : localizeBrandName('bn')
-                : publicStudio?.general?.storeName || localizeBrandName('en')}
+              <BrandLogo branding={publicStudio?.branding} lang={lang} variant="light" size="md" />
             </AppLink>
             <p className="text-zinc-500 leading-relaxed max-w-xs">
-              {publicStudio?.studio?.footer
+              {publicStudio?.branding
                 ? lang === 'bn'
-                  ? publicStudio.studio.footer.brandBlurbBn
-                  : publicStudio.studio.footer.brandBlurbEn
-                : lang === 'bn'
-                  ? 'বই, ডিজিটাল ডাউনলোড ও খাঁটি দেশীয় পণ্যের আধুনিক শপ।'
-                  : 'Books, digital downloads, and authentic Bangladeshi goods.'}
+                  ? publicStudio.branding.taglineBn || publicStudio.branding.taglineEn
+                  : publicStudio.branding.taglineEn
+                : publicStudio?.studio?.footer
+                  ? lang === 'bn'
+                    ? publicStudio.studio.footer.brandBlurbBn
+                    : publicStudio.studio.footer.brandBlurbEn
+                  : lang === 'bn'
+                    ? 'বই, ডিজিটাল ডাউনলোড ও খাঁটি দেশীয় পণ্যের আধুনিক শপ।'
+                    : 'Books, digital downloads, and authentic Bangladeshi goods.'}
             </p>
             <p className="text-zinc-400">
               {localizeLocationText(
-                publicStudio?.general?.businessAddress || 'Dhaka, Bangladesh',
+                (lang === 'bn'
+                  ? publicStudio?.branding?.businessAddressBn || publicStudio?.branding?.businessAddressEn
+                  : publicStudio?.branding?.businessAddressEn) ||
+                  publicStudio?.general?.businessAddress ||
+                  'Dhaka, Bangladesh',
                 lang
               )}
-              {publicStudio?.studio?.footer?.supportPhone
-                ? ` · ${localizeDigits(publicStudio.studio.footer.supportPhone, lang)}`
+              {(publicStudio?.branding?.supportPhone || publicStudio?.studio?.footer?.supportPhone)
+                ? ` · ${localizeDigits(
+                    publicStudio?.branding?.supportPhone || publicStudio?.studio?.footer?.supportPhone || '',
+                    lang
+                  )}`
                 : ''}
             </p>
             {publicStudio?.studio?.footer?.showNewsletter !== false && (

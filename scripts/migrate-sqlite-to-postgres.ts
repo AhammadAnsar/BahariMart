@@ -65,6 +65,7 @@ const CORE_TABLES = [
   'collection_products',
   'seo_metadata',
   'catalog_redirects',
+  'admin_profiles',
 ] as const;
 
 interface TableChecksumReport {

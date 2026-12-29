@@ -35,7 +35,9 @@ export type AdminTabRoute =
   | 'analytics'
   | 'access'
   | 'integrations'
+  | 'branding'
   | 'settings'
+  | 'profile'
   | 'migration'
   | 'cron';
 
@@ -214,6 +216,8 @@ export const EVENTS: EventDefinition[] = [
 
 const ADMIN_TAB_SEGMENTS: Record<string, AdminTabRoute> = {
   dashboard: 'dashboard',
+  overview: 'dashboard',
+  catalog: 'products',
   products: 'products',
   'product-new': 'product-new',
   'add-product': 'product-new',
@@ -227,6 +231,8 @@ const ADMIN_TAB_SEGMENTS: Record<string, AdminTabRoute> = {
   wishlists: 'wishlists',
   orders: 'operations',
   operations: 'operations',
+  returns: 'operations',
+  'incomplete-checkouts': 'operations',
   'fraud-check': 'fraud-check',
   fraud: 'fraud-check',
   invoice: 'invoices',
@@ -236,10 +242,12 @@ const ADMIN_TAB_SEGMENTS: Record<string, AdminTabRoute> = {
   shipping: 'couriers',
   logistics: 'couriers',
   customers: 'customers',
+  sellers: 'vendors',
   vendors: 'vendors',
   marketplace: 'vendors',
   finance: 'finance',
   payments: 'finance',
+  website: 'studio',
   studio: 'studio',
   builder: 'studio',
   posts: 'posts',
@@ -264,8 +272,12 @@ const ADMIN_TAB_SEGMENTS: Record<string, AdminTabRoute> = {
   integrations: 'integrations',
   plugins: 'integrations',
   webhooks: 'integrations',
+  branding: 'branding',
   settings: 'settings',
   system: 'settings',
+  profile: 'profile',
+  me: 'profile',
+  account: 'profile',
   import: 'migration',
   migration: 'migration',
   cron: 'cron',
@@ -305,7 +317,9 @@ const ADMIN_TAB_TO_SEGMENT: Record<AdminTabRoute, string> = {
   analytics: 'analytics',
   access: 'access',
   integrations: 'integrations',
+  branding: 'branding',
   settings: 'settings',
+  profile: 'profile',
   migration: 'import',
   cron: 'cron',
 };

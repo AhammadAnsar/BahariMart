@@ -125,6 +125,38 @@ export interface StaffUserRecord {
   status: 'ACTIVE' | 'SUSPENDED';
   lastLoginAt: string | null;
   createdAt: string;
+  avatarUrl?: string;
+  avatarMediaId?: string;
+  locale?: 'bn' | 'en';
+}
+
+export interface AdminPrincipalProfile {
+  actorType: 'ADMIN' | 'STAFF';
+  actorId: string;
+  displayName: string;
+  email: string;
+  phone: string;
+  avatarUrl: string;
+  avatarMediaId: string;
+  locale: 'bn' | 'en';
+  roleId: string;
+  roleName: string;
+  isSuperAdmin: boolean;
+  permissions: Array<PermissionKey | '*'>;
+  mfaEnabled: boolean;
+  mfaVerified: boolean;
+  updatedAt: string;
+}
+
+export interface AdminSessionView {
+  jti: string;
+  ip: string | null;
+  userAgent: string | null;
+  mfaVerified: boolean;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  isCurrent: boolean;
 }
 
 export interface ActivityLogRecord {

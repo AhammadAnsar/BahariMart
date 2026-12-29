@@ -19,15 +19,17 @@ import {
 import type { AdminOverviewPayload, ProductRecord } from '../types/commerce';
 import { getProductType, isVariantUnlimitedStock, type ProductType } from '../shared/commerce';
 import type { AdminTabRoute, AppRoute } from '../shared/router';
-import { api, getAdminToken, setAdminToken, type CreateTypedProductPayload } from '../lib/api';
+import { api, getAdminToken, setAdminToken } from '../lib/api';
 import { AppLink } from './AppLink';
-import { TypedProductForm } from './TypedProductForm';
+import { BrandLogo, applyBrandingToDocument } from './BrandIdentity';
 import { AdminShell } from './admin/AdminShell';
 import { AdminOverviewView } from './admin/AdminOverviewView';
 import { AdminOrderManagementView } from './admin/AdminOrderManagementView';
 import { AdminInvoiceView } from './admin/AdminInvoiceView';
 import { AdminCourierDashboard } from './admin/AdminCourierDashboard';
-import { ProductEditModal } from './admin/ProductEditModal';
+import { UnifiedProductEditor } from './admin/UnifiedProductEditor';
+import { AdminBusinessBrandingPanel } from './admin/AdminBusinessBrandingPanel';
+import { AdminPersonalProfileView } from './admin/AdminPersonalProfileView';
 import { AdminEntityCrudViews, type CmsEntityTab } from './admin/AdminEntityCrudViews';
 import {
   AdminProductCatalogViews,
@@ -174,6 +176,12 @@ export function AdminWorkspace({
     }
   }, [authenticated]);
 
+  useEffect(() => {
+    if (overview?.branding) {
+      applyBrandingToDocument(overview.branding);
+    }
+  }, [overview?.branding]);
+
   const productTypeCounts = useMemo(() => {
     const counts = { all: 0, book: 0, digital: 0, physical: 0 };
     if (!overview) return counts;
@@ -272,27 +280,6 @@ export function AdminWorkspace({
       setError(err instanceof Error ? err.message : 'Admin authentication failed');
     } finally {
       setLoading(false);
-    }
-  };
-
-  const handleAdminCreateProduct = async (payload: CreateTypedProductPayload) => {
-    setError(null);
-    setNotice(null);
-    try {
-      await api.createAdminProduct(payload);
-      const label =
-        payload.productType === 'book'
-          ? 'Book'
-          : payload.productType === 'digital'
-            ? 'Digital Product'
-            : 'Physical Product';
-      setNotice(`Published new ${label} to BahariMart catalog.`);
-      await loadOverview();
-      onCatalogMutated();
-      setTab('products');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create product');
-      throw err;
     }
   };
 
@@ -420,31 +407,9 @@ export function AdminWorkspace({
       <div className="min-h-screen bg-[#F4F6FA] flex flex-col items-center justify-center px-4 py-12 text-[#0F172A]">
         <div className="w-full max-w-[420px] space-y-6">
           <div className="flex flex-col items-center text-center">
-            <span className="h-11 w-11 rounded-xl bg-white border border-[#E6EAF2] shadow-xs flex items-center justify-center mb-3">
-              <svg viewBox="0 0 28 28" className="w-6 h-6" aria-hidden="true">
-                <path
-                  d="M4 21V7l6.5 8.5L17 7v14"
-                  fill="none"
-                  stroke="#3B82F6"
-                  strokeWidth="2.6"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-                <path
-                  d="M17 13.5L23.5 7v14"
-                  fill="none"
-                  stroke="#14B8A6"
-                  strokeWidth="2.6"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            </span>
-            <p className="text-xl font-bold tracking-tight text-[#02061D]">
-              BahariMart <span className="text-[#2D49CE]">Admin</span>
-            </p>
-            <p className="text-xs text-[#636B7D] mt-1">
-              Marketplace Operations, Fraud Shield &amp; Analytics Console
+            <BrandLogo variant="login" size="lg" />
+            <p className="text-xs text-[#64748B] mt-2">
+              Marketplace Operations, Catalog &amp; Finance Console
             </p>
           </div>
 
@@ -494,7 +459,7 @@ export function AdminWorkspace({
                   type="button"
                   onClick={() => setAuthMode('passcode')}
                   className={`py-1.5 rounded font-medium cursor-pointer ${
-                    authMode === 'passcode' ? 'bg-white text-[#2563EB] shadow-2xs' : 'text-[#64748B]'
+                    authMode === 'passcode' ? 'bg-white text-[#14532D] shadow-2xs' : 'text-[#64748B]'
                   }`}
                 >
                   Master Passcode
@@ -503,7 +468,7 @@ export function AdminWorkspace({
                   type="button"
                   onClick={() => setAuthMode('staff')}
                   className={`py-1.5 rounded font-medium cursor-pointer ${
-                    authMode === 'staff' ? 'bg-white text-[#2563EB] shadow-2xs' : 'text-[#64748B]'
+                    authMode === 'staff' ? 'bg-white text-[#14532D] shadow-2xs' : 'text-[#64748B]'
                   }`}
                 >
                   Staff Account
@@ -588,7 +553,7 @@ export function AdminWorkspace({
               <button
                 type="submit"
                 disabled={loading || statusLoading}
-                className="w-full py-2.5 px-4 bg-[#2D49CE] hover:bg-[#1B2B85] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                className="w-full py-2.5 px-4 bg-[#14532D] hover:bg-[#0F3F22] text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer disabled:opacity-50"
               >
                 {loading
                   ? 'Verifying...'
@@ -687,6 +652,10 @@ export function AdminWorkspace({
           }}
           onOpenIncompleteCheckouts={() => {
             setOrdersInitialSubView('incomplete');
+            setTab('operations');
+          }}
+          onOpenReturns={() => {
+            setOrdersInitialSubView('returns');
             setTab('operations');
           }}
           onOrderCreated={async (orderNumber) => {
@@ -1111,37 +1080,28 @@ export function AdminWorkspace({
         </div>
       )}
 
-      {/* VIEW 2B: Add New Product */}
+      {/* VIEW 2B: Canonical Unified Product Editor (Create) */}
       {tab === 'product-new' && (
-        <div className="max-w-[1180px] mx-auto space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-xl font-semibold text-[#0F172A]">Add new product</h1>
-              <p className="text-xs text-[#64748B] mt-0.5">
-                Create a Book, Digital Deliverable, or Physical Product linked to your categories,
-                brands, and size guides.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setTab('products')}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-[#F8FAFC] border border-[#E6EAF2] text-[#334155] text-xs font-medium rounded-md transition-colors cursor-pointer"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Back to All Products</span>
-            </button>
-          </div>
-
-          <TypedProductForm
-            accent="admin"
+        <div className="max-w-[1280px] mx-auto">
+          <UnifiedProductEditor
+            mode="create"
             sellers={overview.sellers}
             categories={overview.categories}
             brands={overview.brands}
+            tags={overview.tags}
             sizeGuides={overview.sizeGuides}
-            defaultSellerId={targetSellerId}
-            heading="Add New Product (Book · Digital · Physical)"
-            submitLabel="Publish Product"
-            onSubmit={handleAdminCreateProduct}
+            mediaLibrary={overview.mediaLibrary || []}
+            onSaved={async (created) => {
+              setError(null);
+              setNotice(`Saved "${created.titleEn}" to BahariMart catalog.`);
+              await loadOverview();
+              onCatalogMutated();
+              setTab('products');
+            }}
+            onCancel={() => setTab('products')}
+            onTaxonomyCreated={() => {
+              void loadOverview();
+            }}
           />
         </div>
       )}
@@ -1447,6 +1407,38 @@ export function AdminWorkspace({
         />
       )}
 
+      {/* VIEW 4K: Centralized Business & Branding Manager */}
+      {tab === 'branding' && (
+        <div className="max-w-[1360px] mx-auto">
+          <AdminBusinessBrandingPanel
+            initialBranding={overview.branding}
+            mediaLibrary={overview.mediaLibrary || []}
+            onBrandingSaved={async (savedBranding) => {
+              applyBrandingToDocument(savedBranding);
+              setOverview((prev) => (prev ? { ...prev, branding: savedBranding } : prev));
+              setNotice('Business identity and branding updated across storefront, admin, and invoices.');
+              await loadOverview();
+              onStudioPublished?.();
+            }}
+          />
+        </div>
+      )}
+
+      {/* VIEW 4L: Personal Admin/Staff Profile & Account Security */}
+      {tab === 'profile' && (
+        <div className="max-w-[1100px] mx-auto">
+          <AdminPersonalProfileView
+            onProfileUpdated={async (updatedProfile) => {
+              setOverview((prev) =>
+                prev ? { ...prev, currentPrincipal: updatedProfile } : prev
+              );
+              setNotice(`Profile updated for ${updatedProfile.displayName}.`);
+              await loadOverview();
+            }}
+          />
+        </div>
+      )}
+
       {/* VIEW 5: WordPress WXR XML & WooCommerce JSON Importer */}
       {tab === 'migration' && (
         <div className="max-w-[1480px] mx-auto space-y-5">
@@ -1643,23 +1635,40 @@ export function AdminWorkspace({
         </div>
       )}
 
-      {/* Global Product Edit Modal (accessible from All Products, Reviews, Wishlists, etc.) */}
-      <ProductEditModal
-        product={editingProduct}
-        sellers={overview.sellers}
-        brands={overview.brands}
-        categories={overview.categories}
-        attributes={overview.attributes}
-        sizeGuides={overview.sizeGuides}
-        tags={overview.tags}
-        topics={overview.topics}
-        onClose={() => setEditingProduct(null)}
-        onSaved={async (updated) => {
-          setNotice(`Updated "${updated.titleEn}" across catalog and relational taxonomies.`);
-          await loadOverview();
-          onCatalogMutated();
-        }}
-      />
+      {/* Canonical Unified Product Editor Drawer (Edit mode accessible from Products, Reviews, Wishlists) */}
+      {editingProduct && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Edit ${editingProduct.titleEn}`}
+          className="fixed inset-0 z-50 bg-[#0F172A]/45 overflow-y-auto p-3 sm:p-6"
+        >
+          <div className="max-w-[1280px] mx-auto bg-[#FAFAF8] border border-[#E5E4DF] rounded-2xl p-4 sm:p-6 shadow-xl">
+            <UnifiedProductEditor
+              key={editingProduct.id}
+              mode="edit"
+              product={editingProduct}
+              sellers={overview.sellers}
+              categories={overview.categories}
+              brands={overview.brands}
+              tags={overview.tags}
+              sizeGuides={overview.sizeGuides}
+              mediaLibrary={overview.mediaLibrary || []}
+              onSaved={async (updated) => {
+                setEditingProduct(null);
+                setError(null);
+                setNotice(`Updated "${updated.titleEn}" across catalog, variants, and taxonomies.`);
+                await loadOverview();
+                onCatalogMutated();
+              }}
+              onCancel={() => setEditingProduct(null)}
+              onTaxonomyCreated={() => {
+                void loadOverview();
+              }}
+            />
+          </div>
+        </div>
+      )}
     </AdminShell>
   );
 }

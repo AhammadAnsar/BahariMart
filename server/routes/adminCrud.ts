@@ -15,6 +15,7 @@ import {
   type ProductPageLayout,
   type ProductRecord,
   type ProductType,
+  type ProductVariant,
 } from '../../src/shared/commerce';
 import {
   normalizeProductPageLayout,
@@ -474,6 +475,7 @@ export function registerAdminCrudRoutes(
       physicalMeta?: ProductRecord['physicalMeta'];
       pageLayout?: ProductPageLayout;
       landingConfig?: ProductLandingConfig | null;
+      variants?: Array<Partial<ProductVariant>>;
     };
 
     if (body.imageUrl !== undefined && !isSafeMediaUrl(body.imageUrl)) {
@@ -557,35 +559,111 @@ export function registerAdminCrudRoutes(
           }
         }
 
-        // Update primary variant
-        const v0 = product.variants[0];
-        if (v0) {
-          if (typeof body.priceBdt === 'number' && Number.isFinite(body.priceBdt) && body.priceBdt > 0) {
-            v0.priceBdt = Math.round(body.priceBdt);
+        // Full multi-variant matrix preservation (Unified Product Editor)
+        if (Array.isArray(body.variants) && body.variants.length > 0) {
+          const existingById = new Map(product.variants.map((v) => [v.id, v]));
+          const nextVariants: ProductVariant[] = [];
+          const seenSkus = new Set<string>();
+
+          for (let i = 0; i < body.variants.length; i++) {
+            const incoming = body.variants[i];
+            const prev = incoming.id ? existingById.get(incoming.id) : undefined;
+            const id = prev?.id || (typeof incoming.id === 'string' && incoming.id.trim() ? incoming.id.trim() : `var-${Date.now().toString(36)}-${i}`);
+            const priceBdt =
+              typeof incoming.priceBdt === 'number' && Number.isFinite(incoming.priceBdt) && incoming.priceBdt > 0
+                ? Math.round(incoming.priceBdt)
+                : prev?.priceBdt ?? 100;
+            const rawSku = (incoming.sku || prev?.sku || `${product.slug.slice(0, 12)}-${i + 1}`)
+              .trim()
+              .toUpperCase();
+            const sku = seenSkus.has(rawSku) ? `${rawSku}-${i + 1}` : rawSku;
+            seenSkus.add(sku);
+            const reservedStock = prev?.reservedStock ?? 0;
+            const requestedStock =
+              typeof incoming.stock === 'number' && Number.isFinite(incoming.stock) && incoming.stock >= 0
+                ? Math.round(incoming.stock)
+                : prev?.stock ?? 0;
+            const safeStock = Math.max(requestedStock, reservedStock);
+            const labelEn = (incoming.labelEn || prev?.labelEn || 'Standard').trim();
+            const labelBn = (incoming.labelBn || prev?.labelBn || labelEn).trim();
+            const nextVar: ProductVariant = {
+              ...(prev || {}),
+              id,
+              sku,
+              labelEn,
+              labelBn,
+              priceBdt,
+              stock: safeStock,
+              reservedStock,
+              weightGrams:
+                typeof incoming.weightGrams === 'number' && incoming.weightGrams >= 0
+                  ? Math.round(incoming.weightGrams)
+                  : prev?.weightGrams ?? 0,
+              fulfillmentMode: incoming.fulfillmentMode || prev?.fulfillmentMode,
+              formatKind: incoming.formatKind || prev?.formatKind,
+              unlimitedStock: incoming.unlimitedStock ?? prev?.unlimitedStock,
+              downloadFileName: incoming.downloadFileName ?? prev?.downloadFileName,
+            };
+            if (
+              typeof incoming.compareAtBdt === 'number' &&
+              Number.isFinite(incoming.compareAtBdt) &&
+              incoming.compareAtBdt > priceBdt
+            ) {
+              nextVar.compareAtBdt = Math.round(incoming.compareAtBdt);
+            } else {
+              delete nextVar.compareAtBdt;
+            }
+            nextVar.fulfillmentMode = getVariantFulfillmentMode(product, nextVar);
+            nextVar.formatKind = getVariantFormatKind(product, nextVar);
+            nextVar.unlimitedStock = isVariantUnlimitedStock(product, nextVar);
+            if (nextVar.fulfillmentMode === 'digital') {
+              nextVar.weightGrams = 0;
+              nextVar.downloadFileName = sanitizeDownloadFilename(nextVar.downloadFileName || `${product.slug}.txt`);
+            }
+            nextVariants.push(nextVar);
           }
-          if (body.compareAtBdt === null) {
-            delete v0.compareAtBdt;
-          } else if (typeof body.compareAtBdt === 'number' && body.compareAtBdt > v0.priceBdt) {
-            v0.compareAtBdt = Math.round(body.compareAtBdt);
+
+          // Never drop an existing variant that still holds active reserved stock
+          const nextIdSet = new Set(nextVariants.map((v) => v.id));
+          for (const prev of product.variants) {
+            if (!nextIdSet.has(prev.id) && (prev.reservedStock ?? 0) > 0) {
+              throw new Error(
+                `Cannot remove variant "${prev.labelEn}" (${prev.sku}) while ${prev.reservedStock} unit(s) are reserved in active checkouts.`
+              );
+            }
           }
-          if (typeof body.stock === 'number' && Number.isFinite(body.stock) && body.stock >= 0) {
-            v0.stock = Math.round(body.stock);
-          }
-          if (typeof body.sku === 'string' && body.sku.trim()) {
-            v0.sku = body.sku.trim().toUpperCase();
-          }
-          if (typeof body.variantLabelEn === 'string' && body.variantLabelEn.trim()) {
-            v0.labelEn = body.variantLabelEn.trim();
-          }
-          if (typeof body.weightGrams === 'number' && body.weightGrams >= 0) {
-            v0.weightGrams = Math.round(body.weightGrams);
-          }
-          v0.fulfillmentMode = getVariantFulfillmentMode(product, v0);
-          v0.formatKind = getVariantFormatKind(product, v0);
-          v0.unlimitedStock = isVariantUnlimitedStock(product, v0);
-          if (v0.fulfillmentMode === 'digital') {
-            v0.weightGrams = 0;
-            v0.downloadFileName = sanitizeDownloadFilename(v0.downloadFileName || `${product.slug}.txt`);
+          product.variants = nextVariants;
+        } else {
+          // Legacy single-variant fallback (updates primary variant without dropping sibling variants)
+          const v0 = product.variants[0];
+          if (v0) {
+            if (typeof body.priceBdt === 'number' && Number.isFinite(body.priceBdt) && body.priceBdt > 0) {
+              v0.priceBdt = Math.round(body.priceBdt);
+            }
+            if (body.compareAtBdt === null) {
+              delete v0.compareAtBdt;
+            } else if (typeof body.compareAtBdt === 'number' && body.compareAtBdt > v0.priceBdt) {
+              v0.compareAtBdt = Math.round(body.compareAtBdt);
+            }
+            if (typeof body.stock === 'number' && Number.isFinite(body.stock) && body.stock >= 0) {
+              v0.stock = Math.max(Math.round(body.stock), v0.reservedStock ?? 0);
+            }
+            if (typeof body.sku === 'string' && body.sku.trim()) {
+              v0.sku = body.sku.trim().toUpperCase();
+            }
+            if (typeof body.variantLabelEn === 'string' && body.variantLabelEn.trim()) {
+              v0.labelEn = body.variantLabelEn.trim();
+            }
+            if (typeof body.weightGrams === 'number' && body.weightGrams >= 0) {
+              v0.weightGrams = Math.round(body.weightGrams);
+            }
+            v0.fulfillmentMode = getVariantFulfillmentMode(product, v0);
+            v0.formatKind = getVariantFormatKind(product, v0);
+            v0.unlimitedStock = isVariantUnlimitedStock(product, v0);
+            if (v0.fulfillmentMode === 'digital') {
+              v0.weightGrams = 0;
+              v0.downloadFileName = sanitizeDownloadFilename(v0.downloadFileName || `${product.slug}.txt`);
+            }
           }
         }
 
@@ -672,7 +750,9 @@ export function registerAdminCrudRoutes(
       cache.invalidatePrefix('catalog:');
       res.json({ product: updated });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to update product' });
+      const msg = err instanceof Error ? err.message : 'Unable to update product';
+      const status = /reserved in active checkouts/i.test(msg) ? 409 : 400;
+      res.status(status).json({ error: msg });
     }
   });
 

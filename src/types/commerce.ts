@@ -45,6 +45,8 @@ import type {
 } from '../shared/courierDashboard';
 import type {
   ActivityLogRecord,
+  AdminPrincipalProfile,
+  AdminSessionView,
   DigitalLicenseKeyRecord,
   FinancialTransactionRecord,
   PaymentGatewayConfig,
@@ -64,6 +66,7 @@ import type {
   SocialPublishRecord,
 } from '../shared/seoAndMarketing';
 import type {
+  BrandingSettings,
   CommentRecord,
   CustomCodeConfig,
   ExtensionRecord,
@@ -286,6 +289,8 @@ export interface AdminOverviewPayload {
   customCode?: CustomCodeConfig;
   licenseKeys?: DigitalLicenseKeyRecord[];
   systemSettings?: SystemSettings;
+  branding?: BrandingSettings;
+  currentPrincipal?: AdminPrincipalProfile;
   incompleteCheckouts?: IncompleteCheckoutRecord[];
   fraudBlocklist?: FraudBlocklistEntry[];
   fraudTrustedPhones?: FraudTrustedPhone[];
@@ -298,7 +303,10 @@ export interface AdminOverviewPayload {
 export type {
   ActivityLogRecord,
   AdCampaignRecord,
+  AdminPrincipalProfile,
+  AdminSessionView,
   AttributeRecord,
+  BrandingSettings,
   BrandRecord,
   CategoryRecord,
   CheckoutQuoteResult,
