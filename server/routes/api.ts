@@ -806,7 +806,16 @@ export function createApiRouter(deps: ApiDependencies): Router {
     const db = store.snapshot();
     const map = new Map<
       string,
-      { id: string; slug: string; nameEn: string; nameBn: string; count: number; parentId: string | null }
+      {
+        id: string;
+        slug: string;
+        nameEn: string;
+        nameBn: string;
+        count: number;
+        parentId: string | null;
+        imageUrl: string | null;
+        fromRegistry: boolean;
+      }
     >();
 
     for (const cat of db.categories) {
@@ -817,6 +826,8 @@ export function createApiRouter(deps: ApiDependencies): Router {
         nameBn: cat.nameBn,
         count: 0,
         parentId: cat.parentId ?? null,
+        imageUrl: cat.imageUrl ?? null,
+        fromRegistry: true,
       });
     }
 
@@ -833,11 +844,13 @@ export function createApiRouter(deps: ApiDependencies): Router {
           nameBn: product.categoryBn,
           count: 1,
           parentId: null,
+          imageUrl: null,
+          fromRegistry: false,
         });
       }
     }
 
-    // Roll up child counts so parent categories with populated children stay visible in mega menu
+    // Roll up child counts so parent categories reflect products inside child categories
     const byId = new Map(Array.from(map.values()).map((c) => [c.id, c]));
     for (const cat of map.values()) {
       if (cat.parentId && cat.count > 0) {
@@ -846,7 +859,11 @@ export function createApiRouter(deps: ApiDependencies): Router {
       }
     }
 
-    res.json({ categories: Array.from(map.values()).filter((c) => c.count > 0) });
+    res.json({
+      categories: Array.from(map.values())
+        .filter((c) => c.fromRegistry || c.count > 0)
+        .map(({ fromRegistry: _fromRegistry, ...rest }) => rest),
+    });
   });
 
   router.get('/catalog/sellers', (_req: Request, res: Response) => {

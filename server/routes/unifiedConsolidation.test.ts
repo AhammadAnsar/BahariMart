@@ -539,3 +539,60 @@ test('Server-backed Admin Global Search and Idempotent Consolidation Migration w
     await cleanup();
   }
 });
+
+test('Newly created 0-product categories appear immediately in GET /api/v1/catalog/categories and disappear when deleted', async () => {
+  const { baseUrl, adminToken, cleanup } = await startConsolidationTestServer();
+  try {
+    const createRes = await fetch(`${baseUrl}/api/v1/admin/categories`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        nameEn: 'Organic Spices',
+        nameBn: 'খাঁটি মসলা',
+        slug: 'organic-spices',
+        imageUrl: 'https://example.com/spices.jpg',
+      }),
+    });
+    assert.equal(createRes.status, 201);
+    const created = (await createRes.json()) as { category: { id: string; slug: string } };
+    assert.equal(created.category.slug, 'organic-spices');
+
+    const publicRes = await fetch(`${baseUrl}/api/v1/catalog/categories`);
+    assert.equal(publicRes.status, 200);
+    const publicJson = (await publicRes.json()) as {
+      categories: Array<{
+        id: string;
+        slug: string;
+        nameEn: string;
+        nameBn: string;
+        count: number;
+        imageUrl: string | null;
+      }>;
+    };
+    const found = publicJson.categories.find((c) => c.slug === 'organic-spices');
+    assert.ok(found, 'Newly created 0-product category must appear in public /api/v1/catalog/categories');
+    assert.equal(found.nameEn, 'Organic Spices');
+    assert.equal(found.nameBn, 'খাঁটি মসলা');
+    assert.equal(found.count, 0);
+    assert.equal(found.imageUrl, 'https://example.com/spices.jpg');
+
+    const delRes = await fetch(`${baseUrl}/api/v1/admin/categories/${encodeURIComponent(created.category.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(delRes.status, 200);
+
+    const afterDelRes = await fetch(`${baseUrl}/api/v1/catalog/categories`);
+    const afterDelJson = (await afterDelRes.json()) as { categories: Array<{ slug: string }> };
+    assert.ok(
+      !afterDelJson.categories.some((c) => c.slug === 'organic-spices'),
+      'Deleted category must no longer appear in public /api/v1/catalog/categories'
+    );
+  } finally {
+    await cleanup();
+  }
+});
+

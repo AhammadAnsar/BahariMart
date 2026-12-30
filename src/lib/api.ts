@@ -332,6 +332,7 @@ export const api = {
         nameBn: string;
         count: number;
         parentId?: string | null;
+        imageUrl?: string | null;
       }>;
     }>('/api/v1/catalog/categories');
   },

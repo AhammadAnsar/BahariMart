@@ -11,6 +11,7 @@ export interface CategorySummary {
   nameBn: string;
   count: number;
   parentId?: string | null;
+  imageUrl?: string | null;
 }
 
 interface StorefrontSubnavProps {

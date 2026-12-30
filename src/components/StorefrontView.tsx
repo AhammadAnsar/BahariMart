@@ -171,10 +171,12 @@ export function StorefrontView({
     return list;
   }, [products, deptTab]);
 
-  const visualCategories = useMemo(
-    () => categories.filter((c) => c.slug && c.slug !== 'common' && c.count > 0).slice(0, 8),
-    [categories]
-  );
+  const visualCategories = useMemo(() => {
+    const visible = categories.filter((c) => c.slug && c.slug !== 'common');
+    const topLevel = visible.filter((c) => !c.parentId);
+    const subCategories = visible.filter((c) => Boolean(c.parentId));
+    return [...topLevel, ...subCategories].slice(0, 24);
+  }, [categories]);
 
   const publishedPosts = useMemo(
     () => cms.posts.filter((p) => p.status === 'PUBLISHED').slice(0, 3),
@@ -400,17 +402,30 @@ export function StorefrontView({
                   onNavigate={onNavigate}
                   className="bg-white border border-[#E5E4DF] hover:border-[#14532D]/50 hover:bg-[#EDF5F0]/40 rounded-xl p-3 flex flex-col justify-between gap-2 transition-colors group"
                 >
-                  <span className="w-8 h-8 rounded-lg bg-[#EDF5F0] text-[#14532D] inline-flex items-center justify-center">
-                    <Package className="w-4 h-4" aria-hidden="true" />
-                  </span>
+                  {cat.imageUrl ? (
+                    <img
+                      src={cat.imageUrl}
+                      alt={lang === 'bn' ? cat.nameBn : cat.nameEn}
+                      className="w-8 h-8 rounded-lg object-cover border border-[#E5E4DF] bg-[#FAFAF8]"
+                      loading="lazy"
+                    />
+                  ) : (
+                    <span className="w-8 h-8 rounded-lg bg-[#EDF5F0] text-[#14532D] inline-flex items-center justify-center">
+                      <Package className="w-4 h-4" aria-hidden="true" />
+                    </span>
+                  )}
                   <div className="min-w-0">
                     <p className="text-xs font-bold text-[#18181B] group-hover:text-[#14532D] truncate">
                       {lang === 'bn' ? cat.nameBn : cat.nameEn}
                     </p>
                     <p className="text-[11px] text-[#71717A] font-mono-tabular">
-                      {lang === 'bn'
-                        ? `${formatNumber(cat.count, 'bn')}টি পণ্য`
-                        : `${formatNumber(cat.count, 'en')} items`}
+                      {cat.count > 0
+                        ? lang === 'bn'
+                          ? `${formatNumber(cat.count, 'bn')}টি পণ্য`
+                          : `${formatNumber(cat.count, 'en')} items`
+                        : lang === 'bn'
+                          ? 'নতুন বিভাগ'
+                          : 'New category'}
                     </p>
                   </div>
                 </AppLink>
